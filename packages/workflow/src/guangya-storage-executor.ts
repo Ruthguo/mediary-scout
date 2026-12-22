@@ -27,7 +27,7 @@ import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatu
 import { episodeCodeFromFileName } from "./episode-code.js";
 import { isGuangYaAuthError, parseGuangYaShareUrl } from "./guangya-client.js";
 import type { GuangYaResolvedRes, GuangYaTaskStatus } from "./guangya-client.js";
-import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
+import type { DriveDownloadLink, StorageExecutor, UnparsedVideoFile } from "./ports.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
@@ -84,6 +84,7 @@ export interface GuangYaStorageClient {
   restoreShare?(input: { accessToken: string; fileIds: string[]; parentId: string }): Promise<string>;
   getTaskStatus?(taskId: string): Promise<{ status: number }>;
   getSpace?(): Promise<{ totalBytes: number; usedBytes: number } | null>;
+  getDownloadUrl?(input: { fileId: string }): Promise<DriveDownloadLink>;
 }
 
 export interface GuangYaStorageExecutorOptions {
@@ -100,14 +101,6 @@ export interface GuangYaStorageExecutorOptions {
   /** Poll caps for an offline task (overridable so tests don't sleep). */
   taskPollMaxPolls?: number;
   taskPollIntervalMs?: number;
-  /** Subtitle-landing poll caps (transferSubtitleUrl), SEPARATE from the video
-   *  task caps above — the #85 lesson, relearned live on 光鸭 2026-07-02: a
-   *  subtitle is ~100KB and lands in seconds or effectively never, so polling it
-   *  on the video window (60×3s=180s) lets a few stuck assrt fetches silently
-   *  burn ~9 minutes inside one transferSubtitle call (搏击俱乐部). Default
-   *  16×3s≈48s, mirroring the 115 subtitle window budget. */
-  subtitleTaskPollMaxPolls?: number;
-  subtitleTaskPollIntervalMs?: number;
 }
 
 interface VideoFact {
@@ -129,8 +122,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
   private readonly videoExtensions: Set<string>;
   private readonly taskPollMaxPolls: number;
   private readonly taskPollIntervalMs: number;
-  private readonly subtitleTaskPollMaxPolls: number;
-  private readonly subtitleTaskPollIntervalMs: number;
   private nextTransferNumber = 1;
 
   constructor(options: GuangYaStorageExecutorOptions) {
@@ -143,8 +134,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     );
     this.taskPollMaxPolls = options.taskPollMaxPolls ?? 60;
     this.taskPollIntervalMs = options.taskPollIntervalMs ?? 3000;
-    this.subtitleTaskPollMaxPolls = options.subtitleTaskPollMaxPolls ?? 16;
-    this.subtitleTaskPollIntervalMs = options.subtitleTaskPollIntervalMs ?? 3000;
   }
 
   async getSpace(): Promise<{ totalBytes: number; usedBytes: number } | null> {
@@ -152,6 +141,13 @@ export class GuangYaStorageExecutor implements StorageExecutor {
       return null;
     }
     return this.client.getSpace();
+  }
+
+  async getDownloadUrl(input: { fileId: string; userAgent?: string }): Promise<DriveDownloadLink> {
+    if (!this.client.getDownloadUrl) {
+      throw new Error("GUANGYA_DOWNLOAD_UNSUPPORTED: client does not implement getDownloadUrl");
+    }
+    return this.client.getDownloadUrl({ fileId: input.fileId });
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -215,18 +211,26 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     let providerMessage = "";
     try {
       const resolved = await this.client.resolveRes(url);
-      const subs = resolved.btResInfo?.subfiles ?? [];
+      const subs = flattenBtSubfiles(resolved.btResInfo?.subfiles ?? []);
+      const excluded = new Set(resolved.btResInfo?.excludeIndices ?? []);
       const videoIndexes = subs
-        .map((s, i) => ({ idx: s.fileIndex ?? i, name: s.fileName }))
-        .filter((s) => isVideoName(s.name, this.videoExtensions))
+        .map((s) => ({
+          // Protobuf JSON omits uint32 zero values (`fileIndex: 0`), so a missing/null
+          // leaf fileIndex is 0 per the official guangyapan-drive skill, never the
+          // array position `i` (which drifts when directories are flattened).
+          idx: s.fileIndex ?? 0,
+          name: s.fileName,
+        }))
+        .filter((s) => !excluded.has(s.idx) && isVideoName(s.name, this.videoExtensions))
         .map((s) => s.idx);
+      const uniqueVideoIndexes = [...new Set(videoIndexes)];
       const taskInput: Parameters<GuangYaStorageClient["createTask"]>[0] = {
         url: resolved.url || url,
         parentId: safe,
         newName: resolved.btResInfo?.fileName || "offline",
       };
-      if (videoIndexes.length) {
-        taskInput.fileIndexes = videoIndexes;
+      if (uniqueVideoIndexes.length) {
+        taskInput.fileIndexes = uniqueVideoIndexes;
       }
       const taskId = await this.client.createTask(taskInput);
       await this.pollTask(taskId);
@@ -294,7 +298,9 @@ export class GuangYaStorageExecutor implements StorageExecutor {
       const rootItems = await client.listShareFiles(accessToken, "");
       const fileIds = rootItems.map((item) => idOf(item)).filter((id): id is string => Boolean(id));
       if (fileIds.length === 0) {
-        throw new Error("GUANGYA_SHARE_EMPTY: 分享可打开但列不出任何文件(可能被分享者限制或内容审核中),无法转存,请换候选");
+        throw new Error(
+          "GUANGYA_SHARE_EMPTY: 分享当前没有可见文件(光鸭新创建的分享需后台完成分享审核后才可见,或已被限制),无法转存,请换候选",
+        );
       }
       // The submit itself can fail in TRANSIT (timeout / reset) after the server took it:
       // from that moment on the outcome is unknown, so it is treated like an accepted task.
@@ -385,96 +391,6 @@ export class GuangYaStorageExecutor implements StorageExecutor {
     };
     this.nextTransferNumber += 1;
     return attempt;
-  }
-
-  /** Subtitle direct-link landing — the capability gate: this method existing is
-   *  what lights the whole subtitle flow up for 光鸭 (orchestrator probes
-   *  `typeof executor.transferSubtitleUrl === "function"`, zero other wiring).
-   *  Probe-verified live 2026-07-02 (assrt srt → real drive): create_task accepts
-   *  a plain http url directly (no resolve_res needed), RESPECTS newName for url
-   *  tasks (the file lands under exactly that name), and the status-2 task row
-   *  carries the landed fileId. So unlike 115 there is no before/after tree diff
-   *  or basename matching — the task's own fileId IS the materialized file. We
-   *  still confirm that fileId is really present in the target directory before
-   *  reporting success (never trust a task row over the directory itself).
-   *  光鸭 has no task-cancel endpoint in our client, so a timed-out task is
-   *  reported as a soft no_target_change (failed is reserved for hard provider
-   *  errors) and may still land late — the same soft late-landing semantics 115
-   *  accepts when its unambiguous-cancel guard skips. */
-  async transferSubtitleUrl(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt> {
-    // Boundary validation mirrors the 115 executor: the filename comes from an
-    // EXTERNAL provider (assrt) and doubles as 光鸭's newName — a path-y name
-    // would pollute the candidateId AND the landing name. Soft failure (attempt,
-    // not throw); consume a counter slot so ids stay unique.
-    if (/[\\/]/.test(input.filename)) {
-      const invalidAttemptNumber = this.nextTransferNumber;
-      this.nextTransferNumber += 1;
-      return {
-        id: `${input.workflowRunId}_subtitle_${invalidAttemptNumber}`,
-        workflowRunId: input.workflowRunId,
-        candidateId: `subtitle:invalid_name_${invalidAttemptNumber}`,
-        status: "failed",
-        providerMessage:
-          "SUBTITLE_INVALID_FILENAME: filename must be a bare name without path separators (路径分隔符)",
-        materializedFileIds: [],
-      };
-    }
-    const safe = this.assertWithinWriteScope(input.directoryId, "transfer subtitle");
-    const attemptNumber = this.nextTransferNumber;
-    this.nextTransferNumber += 1;
-    const candidateId = `subtitle:${input.filename}`;
-
-    // Status semantics mirror the 115 subtitle path: `failed` is reserved for a
-    // HARD provider error (create_task rejected, API error); a task that was
-    // accepted but produced nothing in the target within the window is the soft
-    // `no_target_change` — the same distinction transfer() draws.
-    let hardErrorMessage = "";
-    let softMissMessage = "";
-    let materializedFileIds: string[] = [];
-    try {
-      const taskId = await this.client.createTask({
-        url: input.url,
-        parentId: safe,
-        newName: input.filename,
-      });
-      const landedFileId = await this.pollTaskForFileId(
-        taskId,
-        this.subtitleTaskPollMaxPolls,
-        this.subtitleTaskPollIntervalMs,
-      );
-      if (!landedFileId) {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 离线任务在轮询窗口内未落盘(任务可能迟到,不等)";
-      } else if ((await this.client.listFiles(safe)).some((item) => idOf(item) === landedFileId)) {
-        materializedFileIds = [landedFileId];
-      } else {
-        softMissMessage = "SUBTITLE_NOT_LANDED: 任务报告完成但 fileId 不在目标目录";
-      }
-    } catch (error) {
-      // Auth failures must surface so the worker freezes the drive — never absorbed.
-      if (isGuangYaAuthError(error)) {
-        throw error;
-      }
-      hardErrorMessage = error instanceof Error ? error.message : String(error);
-    }
-
-    const status: TransferStatus = hardErrorMessage
-      ? "failed"
-      : materializedFileIds.length > 0
-        ? "succeeded"
-        : "no_target_change";
-    return {
-      id: `${input.workflowRunId}_subtitle_${attemptNumber}`,
-      workflowRunId: input.workflowRunId,
-      candidateId,
-      status,
-      providerMessage: hardErrorMessage || softMissMessage,
-      materializedFileIds,
-    };
   }
 
   async flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }> {
@@ -860,6 +776,26 @@ function sizeOf(item: GuangYaStorageItem): number {
 function isVideoName(name: string, videoExtensions: Set<string>): boolean {
   const lower = name.toLowerCase();
   return [...videoExtensions].some((ext) => lower.endsWith(ext));
+}
+
+function flattenBtSubfiles(
+  subfiles: NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"],
+  depth = 1,
+): NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"] {
+  if (depth > MAX_RECURSIVE_COLLECT_DEPTH) {
+    return [];
+  }
+  const leaves: NonNullable<GuangYaResolvedRes["btResInfo"]>["subfiles"] = [];
+  for (const item of subfiles) {
+    if (item.isDir || (item.subfiles && item.subfiles.length > 0)) {
+      if (item.subfiles) {
+        leaves.push(...flattenBtSubfiles(item.subfiles, depth + 1));
+      }
+      continue;
+    }
+    leaves.push(item);
+  }
+  return leaves;
 }
 
 function normalizeId(directoryId: string): string {

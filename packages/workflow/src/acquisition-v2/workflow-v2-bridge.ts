@@ -15,6 +15,7 @@ import {
   type WorkflowStatus,
 } from "../domain.js";
 import { buildReplacementReport, buildSeasonReport, buildSeriesReport, formatReportPushText } from "../notification-report.js";
+import { appliedSelectionPreference } from "../selection-preference.js";
 import { classifyTransferBlock } from "./transfer-block.js";
 import { classifySearchSourceFault } from "./search-source-fault.js";
 import type { RunAcquisitionV2WorkflowResult } from "./workflow-v2.js";
@@ -84,6 +85,8 @@ export function bridgeV2WorkflowToResult(input: {
   v2: RunAcquisitionV2WorkflowResult;
   workflowRunId: string;
   now: () => string;
+  /** Persisted proof that this season's 追完 was already published on a drive. */
+  completionAlreadyNotified?: boolean;
 }): BridgedV2Result {
   const { title, v2, workflowRunId } = input;
   const obtainedSet = new Set(v2.obtained);
@@ -113,6 +116,8 @@ export function bridgeV2WorkflowToResult(input: {
   const sourceFault = classifySearchSourceFault(v2.auditEvents);
   const searchSourceFaultReason = nothingLanded && sourceFault ? sourceFault.reason : null;
 
+  const selectionPreference = appliedSelectionPreference(v2.auditEvents);
+
   const notification = buildNotification({
     title,
     mode: input.mode,
@@ -123,12 +128,28 @@ export function bridgeV2WorkflowToResult(input: {
     newlyObtainedCodes,
     workflowRunId,
     now: input.now,
+    ...(selectionPreference ? { selectionPreference } : {}),
     ...(v2.replacement ? { replacementResults: v2.replacement.results } : {}),
     // A replace run's directories hold old + new files: a landed size would double-count.
     ...(input.mode !== "replace" && v2.landedFileCount !== undefined && v2.landedBytes !== undefined
       ? { fileCount: v2.landedFileCount, totalBytes: v2.landedBytes }
       : {}),
   });
+  // Completion is graded from the account-wide obtained union, but each drive has
+  // its own season row. After one drive announces 追完, lagging active rows on the
+  // other drives can be reconciled to completed on later sweeps with no episode
+  // delta at all. Persist that state transition, but do not publish the same
+  // milestone again (走马上任: 115 on 11-19, then empty 追完 on 123 and UC).
+  // A finale that lands this sweep always has newlyObtained entries and notifies.
+  // A zero-delta completion (provider-ahead, a silent recovery, or a lagging
+  // drive row) is silenced only when persisted history proves this season's
+  // milestone was already published; otherwise even the first zero-delta
+  // completion remains visible.
+  const redundantCompletion =
+    input.mode === "type3" &&
+    input.completionAlreadyNotified === true &&
+    notification.kind === "tracking_completed" &&
+    notification.report?.newlyObtained.length === 0;
 
   return {
     status,
@@ -137,8 +158,8 @@ export function bridgeV2WorkflowToResult(input: {
     decisions: v2.outcome.decisions,
     transferAttempts: v2.outcome.transferAttempts,
     notification,
-    // A leftover recovery is invisible: the run still reconciles, it does not tell anyone.
-    notifications: input.mode === "staging_recovery" ? [] : [notification],
+    // Leftover recovery and redundant per-drive graduations reconcile silently.
+    notifications: input.mode === "staging_recovery" || redundantCompletion ? [] : [notification],
     auditEvents: v2.auditEvents,
     ...(v2.touchedTargetDrives ? { touchedTargetDrives: v2.touchedTargetDrives } : {}),
   };
@@ -254,12 +275,19 @@ function buildNotification(input: {
   now: () => string;
   fileCount?: number;
   totalBytes?: number;
+  selectionPreference?: string;
   /** replace mode: the per-episode outcome of the user's request. */
   replacementResults?: Array<{ episode: string; outcome: "replaced" | "not_found" }>;
 }): NotificationEvent {
   const { title, mode, seasons, status, workflowRunId } = input;
   const noCoverage = status === "no_coverage";
-  const titleMeta = { posterPath: title.posterPath ?? null, tmdbId: title.tmdbId, mediaType: title.type, year: title.year };
+  const titleMeta = {
+    posterPath: title.posterPath ?? null,
+    tmdbId: title.tmdbId,
+    mediaType: title.type,
+    year: title.year,
+    ...(input.selectionPreference ? { selectionPreference: input.selectionPreference } : {}),
+  };
 
   if (mode === "replace") {
     const report = buildReplacementReport({

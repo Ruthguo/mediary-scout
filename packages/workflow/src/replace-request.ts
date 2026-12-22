@@ -498,6 +498,7 @@ export async function runQueuedReplaceRequest(
           // Only a replaced episode names a resource.
           ...(r.outcome === "replaced" && r.label !== undefined ? { label: r.label } : {}),
           ...(r.outcome === "replaced" && r.sizeBytes !== null ? { sizeBytes: r.sizeBytes } : {}),
+          ...(r.outcome === "replaced" && r.driveLabel !== undefined ? { driveLabel: r.driveLabel } : {}),
           note: r.note,
         })),
         oldFiles: replacement?.oldFiles ?? [],
@@ -638,6 +639,7 @@ function messageFor(messages: UserMessage[], episode: string): UserMessage | und
 function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   storageProvider?: string;
   assrtToken?: string;
   jevJudge?: JevJudge;
@@ -648,6 +650,7 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   return {
     ...(deps.preferredLanguage === undefined ? {} : { preferredLanguage: deps.preferredLanguage }),
     ...(deps.qualityPreference === undefined ? {} : { qualityPreference: deps.qualityPreference }),
+    ...(deps.selectionPreference ? { selectionPreference: deps.selectionPreference } : {}),
     ...(deps.storageProvider === undefined ? {} : { storageProvider: deps.storageProvider }),
     ...(deps.assrtToken === undefined ? {} : { assrtToken: deps.assrtToken }),
     ...(deps.jevJudge === undefined ? {} : { jevJudge: deps.jevJudge }),

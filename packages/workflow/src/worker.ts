@@ -86,8 +86,14 @@ export function storageParentForTitle(
 
 /**
  * Merge the per-account worker context (resolved from the run's owner) over the
- * globally-passed deps. Per-account fields (115 storage + landing CIDs) win;
- * everything else falls through to the base. No resolver → base unchanged.
+ * globally-passed deps.
+ *
+ * Resolver-authoritative when a resolver is present — the account's OWN answer
+ * wins even when empty, so one account can never inherit another's choice:
+ * `jevJudge`, `titleResearch`, `selectionPreference`.
+ * Otherwise the resolved value wins, else the base falls through (storage,
+ * resource provider, model, language, quality, brand, assrt token, memory flag,
+ * landing CIDs, drives). No resolver → base unchanged.
  */
 export async function resolveWorkerDeps(
   resolve: ResolveAccountWorkerContext | undefined,
@@ -105,6 +111,7 @@ export async function resolveWorkerDeps(
   llmConfig: { baseURL?: string; modelId?: string } | undefined;
   preferredLanguage: string | undefined;
   qualityPreference: "high" | "medium" | undefined;
+  selectionPreference: string | undefined;
   storageProvider: string | undefined;
   assrtToken: string | undefined;
   jevJudge: JevJudge | undefined;
@@ -127,6 +134,9 @@ export async function resolveWorkerDeps(
     llmConfig: ctx.model !== undefined ? ctx.llmConfig : base.llmConfig,
     preferredLanguage: ctx.preferredLanguage ?? base.preferredLanguage,
     qualityPreference: ctx.qualityPreference ?? base.qualityPreference,
+    // Per-account: with a resolver, its answer is authoritative so an account that
+    // cleared its selection preference does not inherit acct_default's text.
+    selectionPreference: resolve ? ctx.selectionPreference : base.selectionPreference,
     storageProvider: ctx.storageProvider ?? base.storageProvider,
     assrtToken: ctx.assrtToken ?? base.assrtToken,
     // Jev is per-account opt-in: with a resolver, its answer is authoritative even
@@ -183,6 +193,7 @@ export interface AccountWorkerContext {
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   /** The run's drive brand ("pan115" | "quark") — selects brand-specific skill. */
   storageProvider?: string;
   /** assrt token (Settings → 字幕来源). Undefined = 字幕流程不触发。 */
@@ -456,6 +467,7 @@ export async function runQueuedType2Workflow(input: {
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
   now?: () => string;
@@ -512,6 +524,9 @@ export async function runQueuedType2Workflow(input: {
       ...(deps.qualityPreference === undefined
         ? {}
         : { qualityPreference: deps.qualityPreference }),
+      ...(deps.selectionPreference === undefined
+        ? {}
+        : { selectionPreference: deps.selectionPreference }),
       ...(deps.storageProvider === undefined
         ? {}
         : { storageProvider: deps.storageProvider }),
@@ -604,6 +619,7 @@ export async function runScheduledType3Monitoring(input: {
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
   storageParentDirectoryId: string;
@@ -704,8 +720,13 @@ export async function runScheduledType3Monitoring(input: {
     const key = workKey({ accountId: s.accountId, drive: userMessageDrive(s.connectedStorageId), titleKey: s.title.id });
     if (requestKeys.has(key) || busyKeys.has(key)) continue;
     if (await onFrozenDrive(s.accountId, s.connectedStorageId)) continue;
+    // One patrol per season across the account's drives, on a row the patrol will act
+    // on (patrolTrackedState skips a completed or empty TV row), then on the drive that
+    // holds the most of it (ties: listAllTrackedSeasonStates' order, stable by drive) —
+    // not on whichever row the database happened to return first (issue #369).
     const seasonKey = `${s.accountId}::${s.season.id}`;
-    if (!patrolStatesBySeasonKey.has(seasonKey)) {
+    const picked = patrolStatesBySeasonKey.get(seasonKey);
+    if (!picked || patrolRank(s) > patrolRank(picked)) {
       patrolStatesBySeasonKey.set(seasonKey, s);
     }
   }
@@ -743,6 +764,18 @@ export async function runScheduledType3Monitoring(input: {
 }
 
 type ScheduledType3Input = Parameters<typeof runScheduledType3Monitoring>[0];
+
+/** Which of a season's per-drive rows the patrol runs on: first one it acts on, then
+ *  the one holding the most episodes. Higher wins. */
+function patrolRank(state: {
+  title: { type: string };
+  season: { status: string };
+  episodes: readonly EpisodeState[];
+}): number {
+  const actionable =
+    state.title.type === "movie" || (state.season.status === "active" && state.episodes.length > 0);
+  return (actionable ? 1_000_000 : 0) + state.episodes.filter((episode) => episode.obtained).length;
+}
 
 /** One tracked state's patrol; null when there is nothing to do for it. */
 async function patrolTrackedState(args: {
@@ -805,21 +838,15 @@ async function patrolTrackedState(args: {
       }
     }
 
-    let patrolEpisodes = episodes;
+    // What the account's other drives already hold counts as had for the need, but
+    // stays out of this drive's records: the runner gets it separately.
+    let crossDriveObtained: string[] = [];
     if (input.repository.obtainedEpisodesForSeason) {
       const crossDrive = await input.repository.obtainedEpisodesForSeason(
         season.id,
         state.accountId,
       );
-      if (crossDrive.length > 0) {
-        const obtainedCodes = new Set(
-          crossDrive.filter((c) => c.obtained).map((c) => c.episodeCode),
-        );
-        patrolEpisodes = episodes.map((ep) => ({
-          ...ep,
-          obtained: ep.obtained || obtainedCodes.has(ep.episodeCode),
-        }));
-      }
+      crossDriveObtained = crossDrive.filter((c) => c.obtained).map((c) => c.episodeCode);
     }
 
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
@@ -875,11 +902,20 @@ async function patrolTrackedState(args: {
       return { trackedSeasonId: season.id, status: "skipped_active" };
     }
 
+    // A lagging per-drive row may reach completed with zero new episodes after
+    // another drive already announced the finale. Read that persisted proof only
+    // after the reservation wins; a repository without the optional lookup fails
+    // open and keeps the notice.
+    const completionAlreadyNotified =
+      (await input.repository.hasSeasonCompletionNotification?.(season.id, state.accountId)) ?? false;
+
     const runOnce = () =>
       runType3MonitoringV2AndPersist({
         title: state.title,
         season,
-        episodes: patrolEpisodes,
+        episodes,
+        crossDriveObtained,
+        completionAlreadyNotified,
         categoryParentId: requireCategoryParent(
           storageParentForTitle(
             state.title,
@@ -899,6 +935,9 @@ async function patrolTrackedState(args: {
         ...(deps.qualityPreference === undefined
           ? {}
           : { qualityPreference: deps.qualityPreference }),
+        ...(deps.selectionPreference === undefined
+          ? {}
+          : { selectionPreference: deps.selectionPreference }),
         ...(deps.storageProvider === undefined
           ? {}
           : { storageProvider: deps.storageProvider }),
@@ -1011,6 +1050,7 @@ async function patrolMovie(args: {
     llmConfig: { baseURL?: string; modelId?: string } | undefined;
     preferredLanguage: string | undefined;
     qualityPreference: "high" | "medium" | undefined;
+    selectionPreference: string | undefined;
     storageProvider: string | undefined;
     assrtToken: string | undefined;
     jevJudge: JevJudge | undefined;
@@ -1115,6 +1155,9 @@ async function patrolMovie(args: {
       ...(deps.qualityPreference === undefined
         ? {}
         : { qualityPreference: deps.qualityPreference }),
+      ...(deps.selectionPreference === undefined
+        ? {}
+        : { selectionPreference: deps.selectionPreference }),
       ...(deps.storageProvider === undefined
         ? {}
         : { storageProvider: deps.storageProvider }),
@@ -1248,6 +1291,7 @@ export async function runQueuedMovieAcquisition(input: {
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
   moviesParentDirectoryId: string;
@@ -1295,6 +1339,9 @@ export async function runQueuedMovieAcquisition(input: {
       ...(deps.qualityPreference === undefined
         ? {}
         : { qualityPreference: deps.qualityPreference }),
+      ...(deps.selectionPreference === undefined
+        ? {}
+        : { selectionPreference: deps.selectionPreference }),
       ...(deps.storageProvider === undefined
         ? {}
         : { storageProvider: deps.storageProvider }),
@@ -1350,6 +1397,7 @@ export async function runQueuedSeriesInitialization(input: {
   llmConfig?: { baseURL?: string; modelId?: string };
   preferredLanguage?: string;
   qualityPreference?: "high" | "medium";
+  selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
   storageParentDirectoryId: string;
@@ -1417,6 +1465,9 @@ export async function runQueuedSeriesInitialization(input: {
       ...(deps.qualityPreference === undefined
         ? {}
         : { qualityPreference: deps.qualityPreference }),
+      ...(deps.selectionPreference === undefined
+        ? {}
+        : { selectionPreference: deps.selectionPreference }),
       ...(deps.storageProvider === undefined
         ? {}
         : { storageProvider: deps.storageProvider }),

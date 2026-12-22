@@ -354,12 +354,16 @@ export function scheduledDigestItems(
   return scheduled;
 }
 
-/** Title metadata for richer pushes (poster image + tap-through link). */
+/** Extra facts spread verbatim into every `NotificationReport` (poster image,
+ *  tap-through ids, and run-behaviour facts such as the applied selection
+ *  preference). MUST stay a subset of `NotificationReport` — anything added here
+ *  is copied onto the report as-is. */
 export interface NotificationTitleMeta {
   posterPath?: string | null;
   tmdbId?: number;
   mediaType?: MediaType;
   year?: number;
+  selectionPreference?: string;
 }
 
 /** Movie / one-off: nothing to track, just acquired. */
@@ -443,7 +447,7 @@ export function landedSize(report: NotificationReport): { label: string; value: 
   if (fileCount === undefined || totalBytes === undefined || fileCount <= 0 || totalBytes <= 0) {
     return undefined;
   }
-  if (report.status === "acquired") {
+  if (report.status === "acquired" || report.mediaType === "movie") {
     return { label: "体积", value: formatBytes(totalBytes) };
   }
   return { label: "每集", value: `约 ${formatBytes(totalBytes / fileCount)}` };

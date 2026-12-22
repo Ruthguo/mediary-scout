@@ -1,15 +1,20 @@
 import { driveConnectionBadge } from "../../lib/settings-badge";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
+import { resolveRequestOrigin } from "../../lib/request-origin";
 import { connection } from "next/server";
+import { headers } from "next/headers";
 import { Suspense } from "react";
-import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
+import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Tv, Users } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
 import { UnbindStorageButton } from "../../components/unbind-storage-button";
 import { PushNotificationForm } from "../../components/push-notification-form";
+import { MediaServerRefreshForm } from "../../components/media-server-refresh-form";
+import { VirtualEmbyPanel } from "../../components/virtual-emby-panel";
+import { getVirtualEmbyBackfillStatus } from "../../lib/virtual-emby-backfill-runner";
 import { PreferredLanguageForm } from "../../components/preferred-language-form";
-import { QualityPreferenceForm } from "../../components/quality-preference-form";
+import { SelectionPreferenceForm } from "../../components/selection-preference-form";
 import { LlmConfigForm } from "../../components/llm-config-form";
 import { RestoreFreeLlmButton } from "../../components/restore-free-llm-button";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
@@ -38,13 +43,18 @@ import { RemoteAccessSection } from "../../components/settings/remote-access-sec
 import { UpdateSection } from "../../components/settings/update-section";
 import { GitHubNameplate } from "../../components/github-nameplate";
 import { SettingsActionInbox } from "../../components/settings-action-inbox";
-import { loadSettingsAttentionSummary, markSettingsAttentionSeen } from "../../lib/settings-attention-server";
+import {
+  loadSettingsAttentionSummary,
+  markSettingsAttentionSeen,
+  resolveCurrentIsOwner,
+} from "../../lib/settings-attention-server";
 import {
   getAccountConnectedStorages,
   getAccountScopedSettings,
   getCurrentAccountId,
   getCurrentAccountSummary,
   isMultiUserEnabled,
+  isRemoteRequest,
   listManagedAccounts,
   getDailySweepTimes,
   getPatrolConcurrency,
@@ -56,6 +66,7 @@ import {
   getWorkflowRepository,
   PREFERRED_LANGUAGE_SETTING_KEY,
   QUALITY_PREFERENCE_SETTING_KEY,
+  readRawSelectionPreference,
   LLM_BASE_URL_SETTING_KEY,
   LLM_MODEL_ID_SETTING_KEY,
   LLM_API_KEY_SETTING_KEY,
@@ -82,11 +93,17 @@ import {
 import {
   brandSupportsProwlarr,
   brandsSupportingProwlarr,
+  ensureVirtualEmbyToken,
   formatDriveSpaceSummary,
   FREE_LLM_PRESET,
+  loadVirtualEmbySettingsSummary,
   getStorageBrand,
   isFreeLlmPreset,
   isRegisteredStorageProvider,
+  isVirtualEmbyEnabled,
+  MEDIA_SERVER_SETTING_KEYS,
+  parseMediaServerDelaySeconds,
+  resolveInitialSelectionPreferenceText,
 } from "@media-track/workflow";
 import { isDemoMode } from "../../lib/demo-mode";
 
@@ -162,7 +179,13 @@ export default function SettingsPage({
               patrol={
                 <>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <VirtualEmbySection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <DailySweepSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <MediaServerRefreshSection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <PushNotificationSection />
@@ -296,7 +319,11 @@ async function PreferredLanguageSection() {
 async function QualityPreferenceSection() {
   await connection();
   const repository = getAccountScopedSettings(await getCurrentAccountId());
-  const initial = (await repository.getSetting(QUALITY_PREFERENCE_SETTING_KEY)) ?? "any";
+  const [savedSelection, legacyQuality] = await Promise.all([
+    readRawSelectionPreference(repository),
+    repository.getSetting(QUALITY_PREFERENCE_SETTING_KEY),
+  ]);
+  const initial = resolveInitialSelectionPreferenceText({ savedSelection, legacyQuality });
 
   return (
     <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
@@ -304,12 +331,12 @@ async function QualityPreferenceSection() {
         <div>
           <h2 className="panel-title">
             <Gauge size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
-            偏好画质
+            选源要求
           </h2>
-          <p className="panel-note">优先获取的画质档位（覆盖优先，找不到不留缺）</p>
+          <p className="panel-note">电影、剧集、巡检补缺与换源共用的挑片倾向（覆盖优先，找不到理想版本时不留缺）</p>
         </div>
       </div>
-      <QualityPreferenceForm initial={initial} />
+      <SelectionPreferenceForm initial={initial} saved={savedSelection !== null && savedSelection !== undefined} />
     </section>
   );
 }
@@ -674,11 +701,11 @@ async function SubtitleSourceSection() {
       <ServiceBlock
         name="assrt.net 字幕"
         pills={assrtPills({ tokenSet })}
-        summary="非国产内容自动补外挂中文字幕；需网盘支持外链离线（115 / 光鸭 / 123）。"
+        summary="非国产内容自动补外挂中文字幕，保存至本地持久化卷，六大网盘通用、零网盘配额消耗。"
         details={
           <>
             <p>
-              外挂中文字幕来源：assrt.net（伪射手）有免费官方 API，agent 获取非国产剧集/电影时会自动搜字幕候选并挑合适的落盘到视频旁。需网盘支持外链离线落盘（115 / 光鸭 / 123 支持，123 会占用该账号的离线下载额度；夸克、UC、天翼没有可用的离线接口，不触发）。免费申请 Token，留空则该功能完全不启用。国产内容原生中文对白，不需要此功能。
+              外挂中文字幕来源：assrt.net（伪射手）有免费官方 API，agent 获取非国产剧集/电影时会自动搜字幕候选，直接下载（支持自动解压 .zip 字幕包并将 GB18030/UTF-16 转码为 UTF-8）保存到服务端本地持久化卷，六大网盘（115 / 夸克 / UC / 光鸭 / 123 / 天翼）全部通用、不消耗网盘 API 与离线配额，虚拟 Emby 播放时直接加载。你也可以在任意已追踪影视的详情页手动搜索导入或上传本地字幕。免费申请 Token，留空将关闭自动与手动伪射手搜索导入（详情页本地上传字幕始终可用）。国产内容原生中文对白，不需要此功能。
             </p>
             <p>
               了解 assrt.net{" "}
@@ -899,6 +926,109 @@ async function PushNotificationSection() {
       </div>
 
       <PushNotificationForm configured={configured} />
+    </section>
+  );
+}
+
+async function VirtualEmbySection() {
+  await connection();
+  const [accountId, isOwner, hdrs] = await Promise.all([
+    getCurrentAccountId(),
+    resolveCurrentIsOwner(),
+    headers(),
+  ]);
+  if (!accountId || accountId === "acct_unauthenticated") return null;
+  const repository = getWorkflowRepository();
+  const isRemote = isRemoteRequest(hdrs);
+  const [enabled, account, summaryState, initialBackfillStatus] = await Promise.all([
+    isVirtualEmbyEnabled(repository),
+    repository.getAccountById(accountId),
+    loadVirtualEmbySettingsSummary(repository, accountId, { allowProxyStreams: !isRemote })
+      .then((value) => ({ value, error: false }))
+      .catch(() => ({
+        value: { movies: 0, series: 0, episodes: 0, unindexedSeasons: 0 },
+        error: true,
+      })),
+    getVirtualEmbyBackfillStatus(accountId).catch(() => undefined),
+  ]);
+  const counts = {
+    movies: summaryState.value.movies,
+    series: summaryState.value.series,
+    episodes: summaryState.value.episodes,
+  };
+  const token = enabled ? await ensureVirtualEmbyToken(repository, accountId) : "";
+  const initialServerUrl = resolveRequestOrigin(hdrs);
+
+  return (
+    <section id="virtual-emby" className="panel" style={{ maxWidth: 720 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Tv size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            内置虚拟 Emby 服务（零扫库直播）
+          </h2>
+          <p className="panel-note">
+            直接把已连接的网盘聚合成一台 Emby 服务器：网易爆米花 / Infuse / Yamby / AfuseKt 连上即看，免挂载、免 STRM、免扫库
+          </p>
+        </div>
+      </div>
+      <VirtualEmbyPanel
+        initialEnabled={enabled}
+        initialServerUrl={initialServerUrl}
+        username={account?.username ?? "default"}
+        initialToken={token}
+        isOwner={isOwner}
+        isRemote={isRemote}
+        counts={counts}
+        unindexedSeasons={summaryState.value.unindexedSeasons}
+        unindexedCountError={summaryState.error}
+        initialBackfillStatus={initialBackfillStatus}
+      />
+    </section>
+  );
+}
+
+async function MediaServerRefreshSection() {
+  await connection();
+  if (!(await resolveCurrentIsOwner())) return null;
+  const repository = getAccountScopedSettings(await getCurrentAccountId());
+  const [embyUrl, embyKey, jellyfinUrl, jellyfinKey, plexUrl, plexToken, webhookUrl, delayRaw] =
+    await Promise.all([
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyUrl),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.embyApiKey),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinUrl),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexUrl),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.plexToken),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.webhookUrl),
+      repository.getSetting(MEDIA_SERVER_SETTING_KEYS.delaySeconds),
+    ]);
+
+  return (
+    <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <RefreshCw size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            影视服务器入库刷新
+          </h2>
+          <p className="panel-note">
+            新视频落盘后自动触发媒体库扫描（通过 CloudDrive2 / OpenList / rclone 挂载网盘时无需手动扫库）
+          </p>
+        </div>
+      </div>
+      <MediaServerRefreshForm
+        initial={{
+          embyUrl: embyUrl ?? "",
+          embyKeySet: Boolean(embyKey?.trim()),
+          jellyfinUrl: jellyfinUrl ?? "",
+          jellyfinKeySet: Boolean(jellyfinKey?.trim()),
+          plexUrl: plexUrl ?? "",
+          plexTokenSet: Boolean(plexToken?.trim()),
+          webhookSet: Boolean(webhookUrl?.trim()),
+          delaySeconds: parseMediaServerDelaySeconds(delayRaw),
+        }}
+      />
     </section>
   );
 }

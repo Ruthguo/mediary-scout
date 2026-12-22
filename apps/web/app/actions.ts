@@ -563,7 +563,10 @@ export async function savePatrolConcurrencyAction(value: number): Promise<PushSe
 export async function runPatrolNowAction(): Promise<PushSettingsActionResult & { checked?: number }> {
   assertNotDemo();
   try {
-    const { runScheduledType3 } = await import("../lib/workflow-runtime");
+    const { runScheduledType3, workerHasConfiguredDrive } = await import("../lib/workflow-runtime");
+    if (typeof workerHasConfiguredDrive === "function" && !(await workerHasConfiguredDrive())) {
+      return { success: false, message: "尚未连接任何网盘，请先在「网盘连接」中绑定网盘后再巡检。" };
+    }
     const result = await runScheduledType3({ force: true });
     if (result.skipped === "update_in_progress") {
       return { success: false, message: "正在更新，更新完成后再巡检。" };
@@ -595,14 +598,49 @@ export async function saveQualityPreferenceAction(
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { getWorkflowRepository, getCurrentAccountId, QUALITY_PREFERENCE_SETTING_KEY } = await import(
+    const { getWorkflowRepository, requireAuthenticatedAccountId, QUALITY_PREFERENCE_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );
     const repository = getWorkflowRepository();
-    await repository.setAccountSetting(await getCurrentAccountId(), QUALITY_PREFERENCE_SETTING_KEY, quality.trim());
+    await repository.setAccountSetting(await requireAuthenticatedAccountId(), QUALITY_PREFERENCE_SETTING_KEY, quality.trim());
     return { success: true };
   } catch (error) {
     return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export async function saveSelectionPreferenceAction(
+  preference: string,
+): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { normalizeSelectionPreference, SELECTION_PREFERENCE_MAX_LENGTH } = await import(
+      "@media-track/workflow"
+    );
+    const normalized = normalizeSelectionPreference(preference);
+    if (normalized.length > SELECTION_PREFERENCE_MAX_LENGTH) {
+      return {
+        success: false,
+        message: `选源要求最多 ${SELECTION_PREFERENCE_MAX_LENGTH} 字（当前 ${normalized.length} 字）`,
+      };
+    }
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      SELECTION_PREFERENCE_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      SELECTION_PREFERENCE_SETTING_KEY,
+      normalized,
+    );
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : `保存失败：${String(error)}`,
+    };
   }
 }
 
@@ -786,6 +824,13 @@ export async function clearAssrtTokenAction(): Promise<PushSettingsActionResult>
 export async function savePanSouBaseUrlAction(baseURL: string): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    // 探活是服务端向调用者给的任意地址发请求（issue #366 SSRF）。这个设置影响
+    // 整个实例的资源搜索走向，属于站主级配置：多用户下非站主账号不得写。单用户
+    // (含匿名访客) 走 resolveCurrentIsOwner 的既有判定（哨兵账号非站主，一律拒绝）。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改网盘搜索源。" };
+    }
     const { getWorkflowRepository, getCurrentAccountId, PANSOU_BASE_URL_SETTING_KEY, PANSOU_HEALTH_SETTING_KEY } = await import("../lib/workflow-runtime");
     const repository = getWorkflowRepository();
     const accountId = await getCurrentAccountId();
@@ -1215,11 +1260,12 @@ interface MessageWorkInput {
  *  action's catch). */
 async function messageWorkFor(input: MessageWorkInput) {
   const { getActiveWorkspaceScope, getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
-  const { resolveMessageWork } = await import("../lib/user-message-server");
+  const { resolveMessageWorksWithStates } = await import("../lib/user-message-server");
   await requireAuthenticatedAccountId();
   const repo = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(input.storageId);
-  return { repo, scope, work: await resolveMessageWork({ repo, scope, tmdbId: input.tmdbId, mediaType: input.mediaType }) };
+  const { works, states } = await resolveMessageWorksWithStates({ repo, scope, tmdbId: input.tmdbId, mediaType: input.mediaType });
+  return { repo, scope, work: works[0] ?? null, works, states };
 }
 
 /** The message as it will be stored (body trimmed), checked before any lookup: the
@@ -1239,9 +1285,11 @@ export async function postUserMessageAction(
   try {
     const checked = await checkMessageInput(input);
     if (checked.message) return { success: false, message: checked.message };
-    const { repo, work } = await messageWorkFor(input);
+    const { repo, scope, work, works, states } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
-    await repo.createUserMessage({ ...work, body: checked.body, episodeTags: input.episodeTags, now: new Date().toISOString() });
+    const { pickWorkForMessage } = await import("../lib/user-message-server");
+    const targetWork = (await pickWorkForMessage({ repo, scope, works, states, episodeTags: input.episodeTags })) ?? work;
+    await repo.createUserMessage({ ...targetWork, body: checked.body, episodeTags: input.episodeTags, now: new Date().toISOString() });
     return { success: true };
   } catch (error) {
     return { success: false, message: `留言没发出去：${String(error)}` };
@@ -1294,20 +1342,40 @@ export async function processMessagesNowAction(
 ): Promise<PushSettingsActionResult & { status?: ProcessMessagesNowStatus }> {
   assertNotDemo();
   try {
-    const { repo, work } = await messageWorkFor(input);
+    const { repo, work, works } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
     // Like every acquire entry point: never queue a run that can only fail in the worker.
     const preflight = await acquireLlmNotConfigured();
     if (preflight) return { success: false, message: preflight.message };
-    const drive = (await repo.listConnectedStorages(work.accountId)).find((s) => s.id === work.drive);
-    if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
+    const [storages, messageLists] = await Promise.all([
+      repo.listConnectedStorages(work.accountId),
+      Promise.all(works.map((candidateWork) => repo.listUserMessages(candidateWork))),
+    ]);
+    const worksWithPending = works.filter((_, index) =>
+      messageLists[index]?.some((m) => m.status === "pending"),
+    );
+    const checkWorks = worksWithPending.length > 0 ? worksWithPending : [work];
+    for (const candidateWork of checkWorks) {
+      const drive = storages.find((s) => s.id === candidateWork.drive);
+      if (drive?.status === "frozen") return { success: false, message: "这块网盘登录已失效，重新绑定后再处理" };
+    }
     const { queueReplaceRequest } = await import("@media-track/workflow");
-    if ((await repo.markUserMessagesUrgent({ ...work, now: new Date().toISOString() })) === 0) {
+    const nowIso = new Date().toISOString();
+    const markedCounts = await Promise.all(
+      checkWorks.map((candidateWork) => repo.markUserMessagesUrgent({ ...candidateWork, now: nowIso })),
+    );
+    const targetWorks = checkWorks.filter((_, index) => (markedCounts[index] ?? 0) > 0);
+    if (targetWorks.length === 0) {
       return { success: true, status: "nothing_waiting" };
     }
-    const result = await queueReplaceRequest({ repository: repo, work, origin: "user" });
-    if (result.status === "not_tracked") return { success: false, message: MESSAGE_NOT_TRACKED };
-    return { success: true, status: result.status };
+    const results = await Promise.all(
+      targetWorks.map((targetWork) => queueReplaceRequest({ repository: repo, work: targetWork, origin: "user" })),
+    );
+    if (results.every((r) => r.status === "not_tracked")) {
+      return { success: false, message: MESSAGE_NOT_TRACKED };
+    }
+    const status = results.some((r) => r.status === "queued") ? "queued" : "already_running";
+    return { success: true, status };
   } catch (error) {
     return { success: false, message: `没能开始处理：${String(error)}` };
   }
@@ -1323,18 +1391,18 @@ export async function keepEpisodesAsIsAction(
   assertNotDemo();
   try {
     const { USER_MESSAGE_LIMITS } = await import("@media-track/workflow");
-    const { repo, scope, work } = await messageWorkFor(input);
+    const { repo, scope, work, works } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
     const { episodes } = input;
     if (!Array.isArray(episodes) || episodes.length > USER_MESSAGE_LIMITS.tagsMax || episodes.some((e) => typeof e !== "string")) {
       return { success: false, message: "集数不对" };
     }
     const { keepMustWait } = await import("../lib/user-message-server");
-    if (await keepMustWait({ repo, scope, work })) {
+    if (await keepMustWait({ repo, scope, work, works })) {
       const { KEEP_BUSY_HINT } = await import("../lib/user-message-state");
       return { success: false, message: KEEP_BUSY_HINT };
     }
-    await repo.removePendingReplacements({ ...work, episodes });
+    await Promise.all(works.map((w) => repo.removePendingReplacements({ ...w, episodes })));
     return { success: true };
   } catch (error) {
     return { success: false, message: `没能保存：${String(error)}` };
@@ -1361,24 +1429,337 @@ export async function restoreEpisodesToPendingAction(
     const { parsePendingRows, pendingRowsFitWork } = await import("../lib/user-message-server");
     const rows = parsePendingRows(input.episodes, input.mediaType, USER_MESSAGE_LIMITS.tagsMax);
     if (!rows) return { success: false, message: "集数不对" };
-    const { repo, scope, work } = await messageWorkFor(input);
+    const { repo, scope, work, works, states } = await messageWorkFor(input);
     if (!work) return { success: false, message: MESSAGE_NOT_TRACKED };
-    if (!(await pendingRowsFitWork({ repo, scope, work, mediaType: input.mediaType, rows, now: new Date() }))) {
+    const workByMessageId = new Map<string, typeof work>();
+    if (!(await pendingRowsFitWork({ repo, scope, work, works, states, workByMessageId, mediaType: input.mediaType, rows, now: new Date() }))) {
       return { success: false, message: "要恢复的集对不上这部作品" };
     }
     // addPendingReplacements takes one message and one time per call.
-    const groups = new Map<string, { messageId: string; requestedAt: string; episodes: string[] }>();
+    const groups = new Map<string, { targetWork: typeof work; messageId: string; requestedAt: string; episodes: string[] }>();
     for (const row of rows) {
-      const key = `${row.messageId} ${row.requestedAt}`;
-      const group = groups.get(key) ?? { messageId: row.messageId, requestedAt: row.requestedAt, episodes: [] };
+      const targetWork = workByMessageId.get(row.messageId) ?? work;
+      const key = `${targetWork.drive} ${row.messageId} ${row.requestedAt}`;
+      const group = groups.get(key) ?? { targetWork, messageId: row.messageId, requestedAt: row.requestedAt, episodes: [] };
       group.episodes.push(row.episode);
       groups.set(key, group);
     }
-    for (const group of groups.values()) {
-      await repo.addPendingReplacements({ ...work, episodes: group.episodes, messageId: group.messageId, now: group.requestedAt });
-    }
+    await Promise.all(
+      [...groups.values()].map((group) =>
+        repo.addPendingReplacements({
+          ...group.targetWork,
+          episodes: group.episodes,
+          messageId: group.messageId,
+          now: group.requestedAt,
+        }),
+      ),
+    );
     return { success: true };
   } catch (error) {
     return { success: false, message: `没能撤销：${String(error)}` };
+  }
+}
+
+export interface MediaServerFormInput {
+  embyUrl?: string;
+  embyApiKey?: string;
+  jellyfinUrl?: string;
+  jellyfinApiKey?: string;
+  plexUrl?: string;
+  plexToken?: string;
+  webhookUrl?: string;
+  delaySeconds?: number;
+}
+
+export async function saveMediaServerSettingsAction(
+  input: MediaServerFormInput,
+): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以配置媒体服务器刷新。" };
+    }
+    const {
+      MEDIA_SERVER_SETTING_KEYS,
+      MAX_MEDIA_SERVER_DELAY_SECONDS,
+      parseMediaServerDelaySeconds,
+      validateMediaServerUrl,
+    } = await import("@media-track/workflow");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const repository = getWorkflowRepository();
+    const accountId = await requireAuthenticatedAccountId();
+
+    const urlEntries: Array<[string | undefined, string, string, boolean]> = [
+      [input.embyUrl, MEDIA_SERVER_SETTING_KEYS.embyUrl, "Emby 地址", false],
+      [input.jellyfinUrl, MEDIA_SERVER_SETTING_KEYS.jellyfinUrl, "Jellyfin 地址", false],
+      [input.plexUrl, MEDIA_SERVER_SETTING_KEYS.plexUrl, "Plex 地址", false],
+    ];
+    const normalizedUrls: Array<[string, string]> = [];
+    for (const [raw, settingKey, label, allowQuery] of urlEntries) {
+      if (raw === undefined) continue;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        normalizedUrls.push([settingKey, ""]);
+        continue;
+      }
+      const checked = validateMediaServerUrl(trimmed, { allowQuery });
+      if (!checked.ok) {
+        return { success: false, message: `${label}：${checked.message}` };
+      }
+      normalizedUrls.push([settingKey, checked.url]);
+    }
+
+    const typedWebhook = input.webhookUrl?.trim();
+    if (typedWebhook) {
+      const checked = validateMediaServerUrl(typedWebhook, { allowQuery: true });
+      if (!checked.ok) {
+        return { success: false, message: `入库 Webhook：${checked.message}` };
+      }
+    }
+
+    // Check completeness when a server URL is provided without an existing or newly typed secret
+    const checkPair = async (
+      nextUrl: string | undefined,
+      typedSecret: string | undefined,
+      secretKey: string,
+      serverLabel: string,
+    ): Promise<string | null> => {
+      if (nextUrl === undefined) return null;
+      const cleanUrl = nextUrl.trim();
+      if (!cleanUrl) return null;
+      if (typedSecret?.trim()) return null;
+      const existingSecret = (await repository.getAccountSetting(accountId, secretKey))?.trim();
+      if (!existingSecret) {
+        return `${serverLabel} 需要同时填写密钥 / Token`;
+      }
+      return null;
+    };
+
+    const pairError =
+      (await checkPair(input.embyUrl, input.embyApiKey, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "Emby")) ??
+      (await checkPair(input.jellyfinUrl, input.jellyfinApiKey, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "Jellyfin")) ??
+      (await checkPair(input.plexUrl, input.plexToken, MEDIA_SERVER_SETTING_KEYS.plexToken, "Plex"));
+    if (pairError) {
+      return { success: false, message: pairError };
+    }
+
+    if (
+      input.delaySeconds !== undefined &&
+      (!Number.isFinite(input.delaySeconds) ||
+        input.delaySeconds < 0 ||
+        input.delaySeconds > MAX_MEDIA_SERVER_DELAY_SECONDS)
+    ) {
+      return { success: false, message: `刷新延迟需在 0 到 ${MAX_MEDIA_SERVER_DELAY_SECONDS} 秒之间` };
+    }
+
+    for (const [settingKey, val] of normalizedUrls) {
+      await repository.setAccountSetting(accountId, settingKey, val);
+    }
+    if (input.embyUrl !== undefined && !input.embyUrl.trim()) {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "");
+    } else if (input.embyApiKey?.trim()) {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, input.embyApiKey.trim());
+    }
+    if (input.jellyfinUrl !== undefined && !input.jellyfinUrl.trim()) {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "");
+    } else if (input.jellyfinApiKey?.trim()) {
+      await repository.setAccountSetting(
+        accountId,
+        MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey,
+        input.jellyfinApiKey.trim(),
+      );
+    }
+    if (input.plexUrl !== undefined && !input.plexUrl.trim()) {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, "");
+    } else if (input.plexToken?.trim()) {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, input.plexToken.trim());
+    }
+    if (typedWebhook) {
+      const checked = validateMediaServerUrl(typedWebhook, { allowQuery: true });
+      if (checked.ok) {
+        await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.webhookUrl, checked.url);
+      }
+    }
+    if (input.delaySeconds !== undefined) {
+      const sec = parseMediaServerDelaySeconds(String(input.delaySeconds));
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.delaySeconds, String(sec));
+    }
+
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${String(error)}` };
+  }
+}
+
+export async function clearMediaServerChannelAction(
+  channel: string,
+): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以配置媒体服务器刷新。" };
+    }
+    const { MEDIA_SERVER_CHANNEL_KEYS, MEDIA_SERVER_SETTING_KEYS } = await import("@media-track/workflow");
+    if (!(MEDIA_SERVER_CHANNEL_KEYS as readonly string[]).includes(channel)) {
+      return { success: false, message: "未知的媒体服务器类型" };
+    }
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const repository = getWorkflowRepository();
+    const accountId = await requireAuthenticatedAccountId();
+
+    if (channel === "emby") {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyUrl, "");
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.embyApiKey, "");
+    } else if (channel === "jellyfin") {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.jellyfinUrl, "");
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.jellyfinApiKey, "");
+    } else if (channel === "plex") {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexUrl, "");
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.plexToken, "");
+    } else if (channel === "webhook") {
+      await repository.setAccountSetting(accountId, MEDIA_SERVER_SETTING_KEYS.webhookUrl, "");
+    }
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `清除失败：${String(error)}` };
+  }
+}
+
+export async function testMediaServerRefreshAction(
+  draft?: MediaServerFormInput,
+): Promise<PushSettingsActionResult & { refreshed?: string[] }> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以测试媒体服务器刷新。" };
+    }
+    const { refreshConfiguredMediaServers } = await import("@media-track/workflow");
+    const { getAccountScopedSettings, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const scoped = getAccountScopedSettings(accountId);
+    const summary = await refreshConfiguredMediaServers({
+      repository: scoped,
+      items: [{ titleName: "巡影测试入库刷新", mediaType: "movie", year: 2026 }],
+      test: true,
+      delayMs: 0,
+      ...(draft ? { overrides: draft } : {}),
+    });
+    if (summary.refreshed.length === 0 && summary.failures.length === 0) {
+      return { success: false, message: "尚未配置任何媒体服务器或入库 Webhook" };
+    }
+    if (summary.failures.length > 0) {
+      const detail = summary.failures.map((f) => `${f.server}（${f.error}）`).join("；");
+      return {
+        success: false,
+        message: `刷新失败：${detail}`,
+        ...(summary.refreshed.length > 0 ? { refreshed: summary.refreshed } : {}),
+      };
+    }
+    return { success: true, refreshed: summary.refreshed };
+  } catch (error) {
+    return { success: false, message: `测试失败：${String(error)}` };
+  }
+}
+
+export interface VirtualEmbyActionResult {
+  ok: boolean;
+  token?: string;
+  message?: string;
+}
+
+/** Enable or disable the built-in Virtual Emby server (owner-only instance switch). */
+export async function setVirtualEmbyEnabledAction(enabled: boolean): Promise<VirtualEmbyActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以开关虚拟 Emby 服务。" };
+    }
+    const {
+      ensureVirtualEmbyServerId,
+      ensureVirtualEmbyToken,
+      setVirtualEmbyEnabled,
+    } = await import("@media-track/workflow");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    let token: string | undefined;
+    if (enabled) {
+      // Provision serverId + token BEFORE publishing the enabled switch so /emby
+      // never turns on while prerequisites failed to persist.
+      await ensureVirtualEmbyServerId(repository);
+      token = await ensureVirtualEmbyToken(repository, accountId);
+    }
+    await setVirtualEmbyEnabled(repository, enabled);
+    revalidatePath("/settings");
+    revalidatePath("/show/[tmdbId]", "page");
+    return { ok: true, ...(token ? { token } : {}) };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Regenerate the current account's Virtual Emby token (immediately revokes prior tokens). */
+export async function regenerateVirtualEmbyTokenAction(): Promise<VirtualEmbyActionResult> {
+  assertNotDemo();
+  try {
+    const { regenerateVirtualEmbyToken } = await import("@media-track/workflow");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    const token = await regenerateVirtualEmbyToken(repository, accountId);
+    revalidatePath("/settings");
+    revalidatePath("/show/[tmdbId]", "page");
+    return { ok: true, token };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export interface VirtualEmbyBackfillActionResult {
+  ok: boolean;
+  snapshot?: import("../lib/virtual-emby-backfill-runner").VirtualEmbyBackfillJobSnapshot;
+  message?: string;
+}
+
+/** Start asynchronous historical library indexing (`storageDirectoryId` -> `episode_copies`)
+ *  for the current account so pre-existing media appears in Virtual Emby (owner-only). */
+export async function startVirtualEmbyBackfillAction(): Promise<VirtualEmbyBackfillActionResult> {
+  assertNotDemo();
+  try {
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以触发历史片源索引。" };
+    }
+    const { after } = await import("next/server");
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { startVirtualEmbyBackfill } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = await startVirtualEmbyBackfill(accountId, {
+      schedule: (task) => after(() => task),
+    });
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Poll live status of the current account's historical Virtual Emby library backfill job. */
+export async function getVirtualEmbyBackfillStatusAction(): Promise<VirtualEmbyBackfillActionResult> {
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    const { getVirtualEmbyBackfillStatus } = await import("../lib/virtual-emby-backfill-runner");
+    const accountId = await requireAuthenticatedAccountId();
+    const snapshot = await getVirtualEmbyBackfillStatus(accountId);
+    if (snapshot.status === "completed") {
+      revalidatePath("/settings");
+      revalidatePath("/show/[tmdbId]", "page");
+    }
+    return { ok: true, snapshot };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
   }
 }

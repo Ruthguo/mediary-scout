@@ -22,7 +22,15 @@ import {
   type JevJudge,
   createTmdbMetadataProvider,
   TMDB_DIRECT_BASE_URL,
+  TmdbEnrichmentCoordinator,
+  LocalTmdbImageCache,
+  resolveLocalImageCacheMaxBytes,
+  resolveLocalImageCacheRootDir,
+  warmLibraryTmdbEnrichment,
+  isVirtualEmbyEnabled,
   type TmdbAccess,
+  type TmdbEnrichmentTarget,
+  type ConnectedStorage,
   episodeCode,
   FakeResourceProvider,
   FakeStorageExecutor,
@@ -34,6 +42,7 @@ import {
   isFreeLlmPreset,
   isBlankEnvValue,
   llmConfigError,
+  resolveRuntimeSelectionPreference,
   formatDailyDigestPushText,
   scheduledDigestItems,
   getTrackedSeasonStatusView,
@@ -56,6 +65,8 @@ import {
   runScheduledType3Monitoring,
   sweepOrphanStagingDirs,
   sendPushNotifications,
+  extractLandedMediaEvents,
+  refreshConfiguredMediaServers,
   createPostgresWorkflowRepositorySync,
   createSqliteWorkflowRepository,
   migrateLegacyCookieToDefaultAccount,
@@ -1079,7 +1090,7 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     // specific drive it was queued onto.
     const scoped = getAccountScopedSettings(accountId);
     const parents = await getWorkerStorageParents(accountId, connectedStorageId);
-    const { model, llmConfig, preferredLanguage, qualityPreference } = await getAgentModel(scoped);
+    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scoped);
     // The run's drive brand selects its resource sources (quark→PanSou quark-only;
     // 115→PanSou+Prowlarr). null when no drive resolves → default 115 fallback.
     const driveProvider =
@@ -1117,6 +1128,7 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       agentMemory,
       ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
       ...(qualityPreference === undefined ? {} : { qualityPreference }),
+      ...(selectionPreference === undefined ? {} : { selectionPreference }),
       storageParentDirectoryId: parents.tv,
       animeStorageParentDirectoryId: parents.anime,
       moviesParentDirectoryId: parents.movies,
@@ -1279,9 +1291,10 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   // The user's language preference is standing context baked into the agent
   // instance (one global preference), so every workflow — movie, series, type2,
   // anime — searches with it. No per-workflow plumbing.
-  const { model, llmConfig, preferredLanguage, qualityPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+  const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
   const language = preferredLanguage === undefined ? {} : { preferredLanguage };
   const quality = qualityPreference === undefined ? {} : { qualityPreference };
+  const selection = selectionPreference === undefined ? {} : { selectionPreference };
   const storage = await getWorkerStorageExecutor(accountId);
   const parents = await getWorkerStorageParents(accountId);
   const resolveAccountContext = buildAccountContextResolver();
@@ -1306,6 +1319,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     llmConfig,
     ...language,
     ...quality,
+    ...selection,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     resolveAccountContext,
@@ -1328,6 +1342,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     llmConfig,
     ...language,
     ...quality,
+    ...selection,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     resolveAccountContext,
@@ -1350,6 +1365,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     llmConfig,
     ...language,
     ...quality,
+    ...selection,
     moviesParentDirectoryId: parents.movies,
     resolveAccountContext,
     onAuthErrorFreeze,
@@ -1371,6 +1387,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     llmConfig,
     ...language,
     ...quality,
+    ...selection,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     moviesParentDirectoryId: parents.movies,
@@ -1396,6 +1413,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     llmConfig,
     ...language,
     ...quality,
+    ...selection,
     resolveAccountContext,
     onAuthErrorFreeze,
     mayStartRun,
@@ -1421,6 +1439,35 @@ export async function getPreferredLanguage(
 export const PREFERRED_LANGUAGE_SETTING_KEY = "preferred_language";
 
 export const QUALITY_PREFERENCE_SETTING_KEY = "quality_preference";
+
+export const SELECTION_PREFERENCE_SETTING_KEY = "selection_preference";
+
+/** Read this account's raw saved selection_preference (own row first so an explicit ""
+ *  is preserved and does not fall through to global settings; global app_settings is
+ *  only consulted when the account has never written `selection_preference`). */
+export async function readRawSelectionPreference(repository: {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?: (key: string) => Promise<string | null>;
+}): Promise<string | null> {
+  if (repository.getOwnSetting) {
+    const own = await repository.getOwnSetting(SELECTION_PREFERENCE_SETTING_KEY);
+    if (own !== null) return own;
+  }
+  return repository.getSetting(SELECTION_PREFERENCE_SETTING_KEY);
+}
+
+/** Effective runtime selection preference for an account, honoring explicit clear (""),
+ *  legacy `quality_preference` ("high"/"medium"), and the shipped default template. */
+export async function getSelectionPreference(repository: {
+  getSetting(key: string): Promise<string | null>;
+  getOwnSetting?: (key: string) => Promise<string | null>;
+}): Promise<string | undefined> {
+  const [savedSelection, legacyQuality] = await Promise.all([
+    readRawSelectionPreference(repository),
+    repository.getSetting(QUALITY_PREFERENCE_SETTING_KEY),
+  ]);
+  return resolveRuntimeSelectionPreference({ savedSelection, legacyQuality });
+}
 
 /** The user's acquisition quality preference, or undefined when 不限/unset
  *  (the default). undefined → inject NO quality guidance (coverage-only, current
@@ -1518,6 +1565,43 @@ export async function getAssrtToken(
  *  whole workers.dev zone (#83), and this default is the ONLY metadata channel
  *  for a tokenless user. The workers.dev URL still serves older releases. */
 export const DEFAULT_TMDB_PROXY_BASE_URL = "https://tmdb-proxy.mediaryscout.app";
+
+/** Default TMDB image proxy base URL for Virtual Emby artwork (posters + backdrops).
+ *  Routes through the author-hosted `workers/tmdb-proxy` `/img/t/p` binary passthrough so
+ *  mainland Emby players (Infuse / 网易爆米花 / Yamby / AfuseKt) load posters reliably
+ *  without hitting GFW-blocked `image.tmdb.org`. Override via `TMDB_IMAGE_BASE_URL` (full
+ *  image base) or `TMDB_PROXY_BASE_URL` (self-hosted worker origin). */
+export function getVirtualEmbyTmdbImageBaseUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+  return `${proxyBase}/img/t/p`;
+}
+
+const globalForImageCache = globalThis as typeof globalThis & {
+  __mediaryLocalTmdbImageCache?: LocalTmdbImageCache;
+};
+
+/** Shared singleton persistent-volume TMDB image cache used by `/api/tmdb-image` and
+ *  Virtual Emby `/Items/{id}/Images/{type}` (direct-first with 10-min GFW cooldown,
+ *  falling back to `tmdb-proxy` once and storing permanently in `/app/data/image-cache/`). */
+export function getLocalTmdbImageCache(env: NodeJS.ProcessEnv = process.env): LocalTmdbImageCache {
+  if (!globalForImageCache.__mediaryLocalTmdbImageCache) {
+    const explicit = env.TMDB_IMAGE_BASE_URL?.trim();
+    const proxyBase = (env.TMDB_PROXY_BASE_URL?.trim() || DEFAULT_TMDB_PROXY_BASE_URL).replace(/\/+$/, "");
+    globalForImageCache.__mediaryLocalTmdbImageCache = new LocalTmdbImageCache({
+      rootDir: resolveLocalImageCacheRootDir(env),
+      maxBytes: resolveLocalImageCacheMaxBytes(env),
+      proxyBaseOrigin: proxyBase,
+      ...(explicit ? { explicitImageBaseUrl: explicit } : {}),
+    });
+  }
+  return globalForImageCache.__mediaryLocalTmdbImageCache;
+}
 
 /** Ordered TMDB access channels: user's own key (direct) → env token (direct) →
  *  the proxy Worker (always last, no token — the Worker injects the author's).
@@ -1970,6 +2054,30 @@ async function pushNotificationsSince(
           );
         }
       }
+
+      // Issue #373: trigger library scan on configured media servers (Emby / Jellyfin /
+      // Plex / custom webhook) ONLY when real files landed this run/sweep, coalesced
+      // once per account. DETACHED on purpose: the configured settle delay (up to
+      // 120 s) plus HTTP timeouts must never stall run finalization or the sweep.
+      const landedItems = extractLandedMediaEvents(notifications);
+      if (landedItems.length > 0) {
+        void refreshConfiguredMediaServers({ repository: settings, items: landedItems })
+          .then((refreshSummary) => {
+            if (refreshSummary.refreshed.length > 0) {
+              console.log(
+                `[media-server] refreshed ${refreshSummary.refreshed.join(", ")} for ${landedItems.length} landed item(s)`,
+              );
+            }
+            for (const fail of refreshSummary.failures) {
+              console.error(`[media-server] refresh ${fail.server} failed: ${fail.error}`);
+            }
+          })
+          .catch((error: unknown) => {
+            console.error(
+              `[media-server] refresh dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          });
+      }
     }
   } catch (error) {
     console.error(`[media-track] notification push batch failed: ${String(error)}`);
@@ -2226,6 +2334,72 @@ export async function runAutoUpdateIfDue(): Promise<void> {
   else console.warn(`[auto-update] ${tag} not started: ${result.reason}`);
 }
 
+const tmdbEnrichmentCoordinator = new TmdbEnrichmentCoordinator();
+const TMDB_WARM_IDLE_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes when library is caught up
+const TMDB_WARM_BACKFILL_INTERVAL_MS = 2 * 60 * 1000; // 2 minutes while progressive backfill has more items
+const TMDB_WARM_BATCH_SIZE = 6;
+let nextTmdbWarmAtMs = 0;
+let tmdbWarmInFlight = false;
+
+/** Lazily warm TMDB cinema metadata (ratings, genres, cast, studios, runtimes, season posters,
+ *  episode titles/overviews/stills) for a small set of focused Virtual Emby targets within a
+ *  tight latency budget. No-op in demo mode. */
+export async function ensureVirtualEmbyTmdbEnrichment(
+  targets: readonly TmdbEnrichmentTarget[],
+): Promise<void> {
+  if (isDemoMode() || targets.length === 0) return;
+  const repository = getWorkflowRepository();
+  await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
+    repository,
+    getProvider: async () => {
+      const accesses = await getTmdbAccesses(repository);
+      return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+    },
+    targets,
+  });
+}
+
+/** Background progressive warmer for Virtual Emby TMDB enrichment cache.
+ *  Self-throttled (2 min while unattempted eligible backlog remains, 30 min once caught up);
+ *  guarded against overlap and returns immediately when Virtual Emby is disabled, during an
+ *  update hold, or in demo mode. */
+export async function runTmdbEnrichmentWarmIfDue(): Promise<void> {
+  if (isDemoMode() || tmdbWarmInFlight) return;
+  const nowMs = Date.now();
+  if (nowMs < nextTmdbWarmAtMs || isUpdateHoldActive(nowMs)) return;
+  tmdbWarmInFlight = true;
+  try {
+    const repository = getWorkflowRepository();
+    if (!(await isVirtualEmbyEnabled(repository))) {
+      nextTmdbWarmAtMs = nowMs + TMDB_WARM_BACKFILL_INTERVAL_MS;
+      return;
+    }
+    // Reserve next window before running so concurrent checks never pile up.
+    nextTmdbWarmAtMs = nowMs + TMDB_WARM_IDLE_INTERVAL_MS;
+    const res = await warmLibraryTmdbEnrichment({
+      repository,
+      coordinator: tmdbEnrichmentCoordinator,
+      maxFetches: TMDB_WARM_BATCH_SIZE,
+      nowMs,
+      getProvider: async () => {
+        const accesses = await getTmdbAccesses(repository);
+        return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
+      },
+    });
+    if (res.hasMore) {
+      // Unattempted eligible backlog remains — schedule next polite batch in 2 minutes.
+      nextTmdbWarmAtMs = Date.now() + TMDB_WARM_BACKFILL_INTERVAL_MS;
+    }
+    if (res.fetched > 0) {
+      console.log(
+        `[virtual-emby] warmed TMDB cinema metadata for ${res.fetched} item(s) (checked=${res.checkedTargets}, failed=${res.failed}, hasMore=${res.hasMore})`,
+      );
+    }
+  } finally {
+    tmdbWarmInFlight = false;
+  }
+}
+
 /**
  * 每日巡检（per-slot 认领 + 合并补跑）。任何触发源（worker tick / cron / 手动）都
  * 打这里：每次找出「已到点且今天未认领」的时间点，一次性全部认领并只跑一次 sweep
@@ -2311,7 +2485,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
     const accountId = await getCurrentAccountId();
-    const { model, llmConfig, preferredLanguage, qualityPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
     const parents = await getWorkerStorageParents(accountId);
     result = await runScheduledType3Monitoring({
       repository,
@@ -2321,6 +2495,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       llmConfig,
       ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
       ...(qualityPreference === undefined ? {} : { qualityPreference }),
+      ...(selectionPreference === undefined ? {} : { selectionPreference }),
       storageParentDirectoryId: parents.tv,
       animeStorageParentDirectoryId: parents.anime,
       moviesParentDirectoryId: parents.movies,
@@ -2703,6 +2878,52 @@ function extractStorageCredential(
   return { cookie, credential: null };
 }
 
+/** Build a fresh StorageExecutor for interactive playback URL resolution (`getDownloadUrl`).
+ *  Reuses the canonical credential extraction and token-refresh persister (Guangya / Tianyi)
+ *  while zeroing 115's acquisition pacing delay so clicking Play starts instantaneously. */
+export function createPlaybackExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: { ...process.env, MEDIA_TRACK_115_MIN_DELAY_MS: "1" },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
+/** Build a gently-paced StorageExecutor for bulk read-only library indexing (e.g.
+ *  backfilling legacy `tracked_seasons.storageDirectoryId` into `episode_copies`).
+ *  Uses safe 115 pacing (500ms) and a generous read-only API call ceiling (2000). */
+export function createScanExecutorForStorage(storage: ConnectedStorage): StorageExecutor {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  const scopeCids = [storage.rootCid, storage.moviesCid, storage.tvCid, storage.animeCid].filter(
+    (cid): cid is string => Boolean(cid),
+  );
+  const brand = isRegisteredStorageProvider(storage.provider) ? getStorageBrand(storage.provider) : null;
+  return createExecutorForBrand({
+    provider: storage.provider,
+    cookie,
+    ...(credential !== null ? { credential } : {}),
+    scopeCids,
+    env: {
+      ...process.env,
+      MEDIA_TRACK_115_MIN_DELAY_MS: process.env.MEDIA_TRACK_115_MIN_DELAY_MS ?? "500",
+      MEDIA_TRACK_115_MAX_API_CALLS: "2000",
+    },
+    ...(brand?.authKind === "token"
+      ? { onCredentialRefresh: makeTokenPersister(storage.accountId, storage.id, storage.provider) }
+      : {}),
+  });
+}
+
 /**
  * Provision a drive's media tree (Mediary Scout/{Movies,TV,Anime}) under the
  * account root and return the CIDs. Uses an UNRESTRICTED bootstrap executor — a
@@ -2808,29 +3029,55 @@ function makeTokenPersister(
   };
 }
 
+function hasUsableStorageCredential(storage: { provider: string; payload: unknown }): boolean {
+  const { cookie, credential } = extractStorageCredential(storage.provider, storage.payload);
+  return Boolean(cookie || credential);
+}
+
+/** Pick the default drive for an account when no explicit `connectedStorageId` is
+ *  passed: first active registered drive with a valid credential, then any
+ *  registered drive with a valid credential. */
+function pickDefaultConnectedStorage<
+  T extends { id: string; provider: string; status: "active" | "frozen"; payload: unknown },
+>(storages: readonly T[]): T | undefined {
+  const registered = storages.filter((storage) => isRegisteredStorageProvider(storage.provider));
+  return (
+    registered.find((storage) => storage.status === "active" && hasUsableStorageCredential(storage)) ??
+    registered.find((storage) => hasUsableStorageCredential(storage))
+  );
+}
+
 /** The drive an unbound run of this account lands on — the same pick as
  *  getAccountStorageCredentials(accountId, null), without its credential checks
  *  or directory provisioning. Used only as the patrol's per-drive key. */
 async function defaultDriveIdOf(accountId: string): Promise<string | null> {
   const storages = await getWorkflowRepository().listConnectedStorages(accountId);
-  return storages.find((storage) => isRegisteredStorageProvider(storage.provider))?.id ?? null;
+  const picked = pickDefaultConnectedStorage(storages);
+  if (picked) {
+    return picked.id;
+  }
+  const registered = storages.filter((storage) => isRegisteredStorageProvider(storage.provider));
+  return registered.find((storage) => storage.status === "active")?.id ?? registered[0]?.id ?? null;
 }
 
 async function getAccountStorageCredentials(
   accountId: string,
   connectedStorageId?: string | null,
+  options?: { strictId?: boolean },
 ): Promise<AccountStorageCredentials | null> {
   try {
     const storages = await getWorkflowRepository().listConnectedStorages(accountId);
     // Tree model: when a specific drive is pinned (the run's connected_storage_id),
-    // resolve THAT drive; otherwise the account's first registered-brand drive
-    // (single-drive / primary). Brand-agnostic — 115 or quark. Never silently fall
-    // through to another drive.
-    const drive = connectedStorageId
-      ? storages.find(
-          (storage) => storage.id === connectedStorageId && isRegisteredStorageProvider(storage.provider),
-        )
-      : storages.find((storage) => isRegisteredStorageProvider(storage.provider));
+    // resolve THAT drive if it is still bound; if that drive was later unbound or
+    // re-bound under a new storageId, fall back to the account's default active
+    // drive unless the caller requested strictId (e.g. testConnection on a card).
+    const explicit = connectedStorageId
+      ? storages.find((storage) => storage.id === connectedStorageId && isRegisteredStorageProvider(storage.provider))
+      : undefined;
+    const drive =
+      connectedStorageId && options?.strictId
+        ? explicit
+        : (explicit ?? pickDefaultConnectedStorage(storages));
     if (!drive) {
       return null;
     }
@@ -2961,7 +3208,7 @@ export async function testConnection(
   accountId: string,
   connectedStorageId: string,
 ): Promise<{ ok: boolean; status: "active" | "frozen"; message: string }> {
-  const creds = await getAccountStorageCredentials(accountId, connectedStorageId);
+  const creds = await getAccountStorageCredentials(accountId, connectedStorageId, { strictId: true });
   if (!creds) {
     return { ok: false, status: "frozen", message: "找不到该网盘的凭证。" };
   }
@@ -3023,6 +3270,7 @@ async function probeStorageConnection(
   if (provider === "tianyi") {
     const blob = (credential ?? {}) as {
       sessionKey?: string;
+      sessionSecret?: string;
       accessToken?: string;
       refreshToken?: string;
       familySessionKey?: string;
@@ -3034,6 +3282,7 @@ async function probeStorageConnection(
     // failing throws TianyiAuthError (caller freezes). rootCid unused.
     await new TianyiClient({
       sessionKey: blob.sessionKey ?? "",
+      ...(blob.sessionSecret === undefined ? {} : { sessionSecret: blob.sessionSecret }),
       accessToken: blob.accessToken ?? "",
       refreshToken: blob.refreshToken ?? "",
       ...(blob.familySessionKey === undefined ? {} : { familySessionKey: blob.familySessionKey }),
@@ -3093,6 +3342,30 @@ export async function workerHasConfiguredDrive(): Promise<boolean> {
   }
 }
 
+const NO_CONNECTED_DRIVE_MESSAGE =
+  "尚未连接可用网盘，请先在「设置 → 网盘连接」中绑定网盘后再试。";
+
+function createUnconfiguredStorageExecutor(): StorageExecutor {
+  const fail = async (): Promise<never> => {
+    throw new Error(NO_CONNECTED_DRIVE_MESSAGE);
+  };
+  return {
+    getSpace: async () => null,
+    createDirectory: fail,
+    listVideoFiles: fail,
+    listUnparsedVideoFiles: fail,
+    renameFile: fail,
+    transfer: fail,
+    flattenDirectory: fail,
+    deleteFiles: fail,
+    removeDirectory: fail,
+    listTree: fail,
+    listSubdirectories: fail,
+    listChildDirectories: fail,
+    moveFiles: fail,
+  };
+}
+
 async function getWorkerStorageExecutor(
   accountId: string = DEFAULT_ACCOUNT_ID,
   connectedStorageId?: string | null,
@@ -3134,13 +3407,26 @@ async function getWorkerStorageExecutor(
     // wrong provider, that fallback produces misleading PAN115_COOKIE / write
     // scope errors and can abort a cross-drive patrol. The caller isolates this
     // unavailable drive and continues patrolling the remaining connected ones.
+    // (getAccountStorageCredentials already fell back to the account's default
+    // active drive above; reaching here means no usable drive exists at all.)
     if (connectedStorageId) {
       throw new Error(
         `CONNECTED_STORAGE_UNAVAILABLE: ${connectedStorageId} is unbound or has no usable credential`,
       );
     }
-    // No drive bound yet → legacy env-cookie 115 path (fresh deploy bootstrap).
-    return createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
+    // No drive bound yet: legacy env-cookie 115 bootstrap when PAN115_COOKIE AND explicit 115 write
+    // scope CIDs are configured in env; otherwise return a lazy brand-agnostic
+    // placeholder so outer callers (runScheduledType3, runNextQueuedWorkflow) don't
+    // crash on "PAN115_COOKIE is required" or "MEDIA_TRACK_115_WRITE_SCOPE_REQUIRED"
+    // when a DB-hydrated pan115.cookie mirror exists without env write-scope CIDs.
+    const hasEnv115Cookie = (process.env.PAN115_COOKIE ?? "").trim().length > 0;
+    const hasEnv115WriteScope =
+      (process.env.MEDIA_TRACK_115_TEST_ROOT_CID ?? "").trim().length > 0 ||
+      (process.env.MEDIA_TRACK_115_WRITE_SCOPE_CIDS ?? "").trim().length > 0;
+    if (hasEnv115Cookie && hasEnv115WriteScope) {
+      return createProtectedPan115CookieStorageExecutorFromEnv({ env: process.env });
+    }
+    return createUnconfiguredStorageExecutor();
   }
   if (adapter !== "fake") {
     throw new Error(`MEDIA_TRACK_STORAGE_ADAPTER_UNSUPPORTED: ${adapter}`);
@@ -3412,6 +3698,7 @@ export async function acquireLlmPreflightError(
 
 async function getAgentModel(repository: {
   getSetting(key: string): Promise<string | null>;
+  getOwnSetting?: (key: string) => Promise<string | null>;
 }): Promise<{
   model: ReturnType<typeof createAgentModelFromEnv>;
   /** The config that built `model` (baseURL/modelId only — NEVER the apiKey: the
@@ -3420,12 +3707,14 @@ async function getAgentModel(repository: {
   llmConfig: { baseURL?: string; modelId?: string };
   preferredLanguage: string | undefined;
   qualityPreference: "high" | "medium" | undefined;
+  selectionPreference: string | undefined;
 }> {
   assertWorkflowAgentAdapterPolicy(process.env);
   const env = process.env;
   const adapter = env.MEDIA_TRACK_AGENT_ADAPTER === "vercel-ai" ? "vercel-ai" : "fake";
   const preferredLanguage = await getPreferredLanguage(repository);
   const qualityPreference = await getQualityPreference(repository);
+  const selectionPreference = await getSelectionPreference(repository);
 
   // Resolve the live model config the SAME way the test action does (shared
   // resolver) — DB-first, then .env, then the shipped free preset
@@ -3460,7 +3749,7 @@ async function getAgentModel(repository: {
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(modelId === undefined ? {} : { modelId }),
   };
-  return { model, llmConfig, preferredLanguage, qualityPreference };
+  return { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference };
 }
 
 function fakeTransferOutcomes() {
@@ -4268,6 +4557,7 @@ async function bindTianyiConnectedStorage(session: TianyiSession): Promise<{ pro
   // top-level blob on every renewal). familySessionKey rides along only when present.
   const credentialBlob: Record<string, unknown> = {
     sessionKey: session.sessionKey,
+    ...(session.sessionSecret ? { sessionSecret: session.sessionSecret } : {}),
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     ...(session.familySessionKey ? { familySessionKey: session.familySessionKey } : {}),

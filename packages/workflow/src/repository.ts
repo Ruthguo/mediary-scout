@@ -1,5 +1,6 @@
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
   compareEpisodeCodes,
   isStagingJanitorId,
@@ -11,10 +12,17 @@ import {
   type CrossDriveEpisodeOwnership,
   type DriveSpaceCacheEntry,
   type EpisodeCopy,
+  type EpisodeCopyFileStatus,
   type EpisodeState,
+  type LocalSubtitle,
   type MediaTitle,
+  type MediaType,
   type NotificationEvent,
+  type PlaybackProgress,
   type ResourceSnapshot,
+  type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
+  type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -385,6 +393,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    *  each under its owner's credentials. */
   listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]>;
   listEpisodeStates(trackedSeasonId: string, scope?: ScopeArg): Promise<EpisodeState[]>;
+  /**
+   * Whether this account has ever published 追完 for the season, on any drive.
+   * Used to reconcile lagging per-drive completed rows silently. Optional for
+   * lightweight repository fakes; absence must fail open (keep the notification).
+   */
+  hasSeasonCompletionNotification?(trackedSeasonId: string, accountId: string): Promise<boolean>;
   /** Most-recent-first notification feed for the (account, storage) scope. */
   listNotifications(input?: {
     limit?: number;
@@ -410,6 +424,16 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   /** Per-account settings: LLM/TMDB/Prowlarr/PanSou/画质/语言/push, etc. */
   getAccountSetting(accountId: string, key: string): Promise<string | null>;
   setAccountSetting(accountId: string, key: string, value: string): Promise<void>;
+  /** Atomically compare-and-set an account setting. When `expectedValue === null`, inserts
+   *  ONLY if no row exists; otherwise updates ONLY if the stored value matches `expectedValue`
+   *  and differs from `nextValue` (same-value CAS returns false). Returns true iff this caller
+   *  won the transition. */
+  compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean>;
   /** One-shot idempotent migration: pin legacy tracked_seasons/workflow_runs rows
    *  whose connected_storage_id is null to their account's earliest (primary)
    *  drive. Accounts with no drive are skipped. Returns how many rows were filled. */
@@ -467,15 +491,95 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   upsertDriveSpaceCache?(entry: DriveSpaceCacheEntry): Promise<void>;
   /** Read cached space for one drive, or null if never probed. */
   getDriveSpaceCache?(storageId: string): Promise<DriveSpaceCacheEntry | null>;
+  /** Atomically set an app-level setting only if absent, returning the winning stored value. */
+  setSettingIfAbsent?(key: string, value: string): Promise<string>;
+  /** Atomically set an account-scoped setting only if absent, returning the winning stored value. */
+  setAccountSettingIfAbsent?(accountId: string, key: string, value: string): Promise<string>;
+  /** Look up an account by exact `(key, value)` in `account_settings` via a single indexed query. */
+  findAccountBySetting?(key: string, value: string): Promise<Account | null>;
   /** Record or update physical episode copies landed on a drive (`episode_copies`, C8). */
   upsertEpisodeCopies?(copies: readonly EpisodeCopy[]): Promise<void>;
+  /** Atomically insert episode copies ONLY when `(tracked_season_id, episode_code, storage_id)`
+   *  does not already exist — never overwrites existing rows or `missing_on_drive` tombstones.
+   *  Returns the count of newly inserted rows. */
+  insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number>;
+  /** Lazily update physical file status of one drive copy (e.g. `missing_on_drive` on 404)
+   *  WITHOUT mutating `episode_states.obtained`, so patrol never resurrects user-deleted files. */
+  setEpisodeCopyFileStatus?(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileStatus: EpisodeCopyFileStatus;
+    verifiedAt: string;
+  }): Promise<void>;
+  /** Lazily record that a specific `fileId` on a drive copy is missing. If sibling fileIds
+   *  remain on the same `(trackedSeasonId, episodeCode, storageId)` row, only the dead fileId
+   *  is pruned; once no live fileIds remain, the row is tombstoned `missing_on_drive`. */
+  markEpisodeCopyFileMissing?(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileId: string;
+    verifiedAt: string;
+  }): Promise<void>;
   /** List recorded episode copies for a tracked season (`episode_copies`, C8). */
   listEpisodeCopies?(trackedSeasonId: string): Promise<EpisodeCopy[]>;
+  /** Batch-list episode copies for multiple tracked seasons (used by Virtual Emby). */
+  listEpisodeCopiesForSeasons?(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]>;
   /** Cross-drive union of obtained episodes + drive ownership for a season (C9). */
   obtainedEpisodesForSeason?(
     trackedSeasonId: string,
     accountId?: string,
   ): Promise<CrossDriveEpisodeOwnership[]>;
+  /** Upsert per-account watch progress / played state (`playback_progress`). */
+  upsertPlaybackProgress?(entry: PlaybackProgress): Promise<void>;
+  /** Read one episode/movie's playback progress for an account, or null if unseen. */
+  getPlaybackProgress?(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeNumber: number;
+  }): Promise<PlaybackProgress | null>;
+  /** List playback progress rows for an account (most recently played first), optionally filtered by title. */
+  listPlaybackProgress?(
+    accountId: string,
+    filter?: { tmdbId?: number; mediaType?: MediaType },
+  ): Promise<PlaybackProgress[]>;
+  /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`.
+   *  When `options.maxPerEpisode` is provided, rejects inserts that would exceed the per-episode cap atomically. */
+  upsertLocalSubtitle?(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }>;
+  /** List local-volume subtitles for an account + title, optionally narrowed to season and/or episode. */
+  listLocalSubtitles?(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]>;
+  /** Fetch one local subtitle row owned by `accountId`. */
+  getLocalSubtitleById?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Delete one local subtitle row owned by `accountId` and return the deleted row (for disk unlink), or null if absent. */
+  deleteLocalSubtitle?(input: { accountId: string; id: string }): Promise<LocalSubtitle | null>;
+  /** Fetch one persisted TMDB enrichment cache row (`seasonNumber === 0` for title, `>= 1` for season). */
+  getTmdbEnrichment?(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null>;
+  /** Batch-load persisted TMDB enrichment rows (title + all cached seasons) for a set of titles in one pass. */
+  listTmdbEnrichments?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]>;
+  /** Lightweight freshness-only projection for the progressive background warmer (omits heavy payloads). */
+  listTmdbEnrichmentMeta?(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]>;
+  /** Upsert one persisted TMDB enrichment cache row keyed by `(tmdbKind, tmdbId, seasonNumber)`. */
+  upsertTmdbEnrichment?(record: TmdbEnrichmentRecord): Promise<void>;
   // recordDeadLink + listDeadLinkKeys come from DeadLinkStore.
 }
 
@@ -561,6 +665,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly episodeSources = new Map<string, EpisodeSource>();
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
+  private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly localSubtitles = new Map<string, LocalSubtitle>();
+  private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
 
   async getSetting(key: string): Promise<string | null> {
     return this.settings.get(key) ?? null;
@@ -568,6 +675,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async setSetting(key: string, value: string): Promise<void> {
     this.settings.set(key, value);
+  }
+
+  async setSettingIfAbsent(key: string, value: string): Promise<string> {
+    const existing = this.settings.get(key);
+    if (existing !== undefined && existing.trim().length > 0) {
+      return existing;
+    }
+    this.settings.set(key, value);
+    return value;
   }
 
   async deleteSetting(key: string): Promise<void> {
@@ -585,6 +701,56 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.accountSettings.set(accountId, bucket);
     }
     bucket.set(key, value);
+  }
+
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
+    let bucket = this.accountSettings.get(accountId);
+    const current = bucket?.get(key) ?? null;
+    if (current !== expectedValue) {
+      return false;
+    }
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    bucket.set(key, nextValue);
+    return true;
+  }
+
+  async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
+    let bucket = this.accountSettings.get(accountId);
+    const existing = bucket?.get(key);
+    if (existing !== undefined && existing.trim().length > 0) {
+      return existing;
+    }
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      this.accountSettings.set(accountId, bucket);
+    }
+    bucket.set(key, value);
+    return value;
+  }
+
+  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+    let matched: Account | null = null;
+    for (const [accountId, bucket] of this.accountSettings) {
+      if (bucket.get(key) === value) {
+        const account = this.accounts.get(accountId);
+        if (!account) continue;
+        // Fail closed if duplicate setting values match multiple accounts.
+        if (matched) return null;
+        matched = { ...account };
+      }
+    }
+    return matched;
   }
 
   async backfillConnectedStorageId(): Promise<number> {
@@ -810,18 +976,138 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return entry ? { ...entry } : null;
   }
 
+  private episodeCopyKey(trackedSeasonId: string, episodeCode: string, storageId: string): string {
+    return JSON.stringify([trackedSeasonId, episodeCode, storageId]);
+  }
+
+  /** Normalize an EpisodeCopy to match SqliteWorkflowRepository and PostgresWorkflowRepository
+   *  readback semantics (`fileStatus` is omitted when "present"; `verifiedAt` is omitted when null/empty). */
+  private normalizeEpisodeCopy(
+    copy: EpisodeCopy,
+    resolvedStatus: EpisodeCopyFileStatus | undefined,
+    resolvedVerifiedAt: string | null | undefined,
+    overrides?: { fileIds?: string[]; sizeBytes?: number | null; quality?: string | null },
+  ): EpisodeCopy {
+    const rawSize = overrides?.sizeBytes !== undefined ? overrides.sizeBytes : copy.sizeBytes;
+    const sizeBytes = rawSize !== null && Number.isFinite(rawSize) ? Math.trunc(rawSize) : null;
+    const next: EpisodeCopy = {
+      trackedSeasonId: copy.trackedSeasonId,
+      episodeCode: copy.episodeCode,
+      storageId: copy.storageId,
+      fileIds: overrides?.fileIds ? [...overrides.fileIds] : [...copy.fileIds],
+      sizeBytes,
+      quality: overrides?.quality !== undefined ? overrides.quality : (copy.quality ?? null),
+      runId: copy.runId,
+      recordedAt: copy.recordedAt,
+    };
+    if (resolvedStatus === "missing_on_drive") {
+      next.fileStatus = "missing_on_drive";
+    }
+    if (typeof resolvedVerifiedAt === "string" && resolvedVerifiedAt.length > 0) {
+      next.verifiedAt = resolvedVerifiedAt;
+    }
+    return next;
+  }
+
   async upsertEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<void> {
     for (const copy of copies) {
-      const key = `${copy.trackedSeasonId}::${copy.episodeCode}::${copy.storageId}`;
-      this.episodeCopies.set(key, {
-        ...copy,
-        fileIds: [...copy.fileIds],
-        sizeBytes:
-          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes)
-            ? Math.trunc(copy.sizeBytes)
-            : null,
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
+      const existing = this.episodeCopies.get(key);
+      const sizeBytes =
+        copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null;
+      const mergedFileIds = copy.fileIds.length > 0 || !existing ? [...copy.fileIds] : [...existing.fileIds];
+      const samePhysicalFiles =
+        existing !== undefined &&
+        (copy.fileIds.length === 0 ||
+          (existing.fileIds.length === mergedFileIds.length &&
+            existing.fileIds.every((id, idx) => id === mergedFileIds[idx])));
+      let resolvedStatus: EpisodeCopyFileStatus | undefined;
+      if (copy.fileStatus !== undefined) {
+        resolvedStatus = copy.fileStatus;
+      } else if (samePhysicalFiles) {
+        resolvedStatus = existing?.fileStatus;
+      }
+      let resolvedVerifiedAt: string | null | undefined;
+      if (copy.verifiedAt !== undefined) {
+        resolvedVerifiedAt = copy.verifiedAt;
+      } else if (copy.fileStatus === undefined && samePhysicalFiles) {
+        resolvedVerifiedAt = existing?.verifiedAt;
+      }
+      const next = this.normalizeEpisodeCopy(copy, resolvedStatus, resolvedVerifiedAt, {
+        fileIds: mergedFileIds,
+        sizeBytes: sizeBytes ?? existing?.sizeBytes ?? null,
+        quality: copy.quality ?? existing?.quality ?? null,
       });
+      this.episodeCopies.set(key, next);
     }
+  }
+
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    let inserted = 0;
+    for (const copy of copies) {
+      const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
+      if (this.episodeCopies.has(key)) continue;
+      const next = this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt);
+      this.episodeCopies.set(key, next);
+      inserted += 1;
+    }
+    return inserted;
+  }
+
+  async markEpisodeCopyFileMissing(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileId: string;
+    verifiedAt: string;
+  }): Promise<void> {
+    const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
+    const existing = this.episodeCopies.get(key);
+    if (existing && existing.fileIds.length > 0 && !existing.fileIds.includes(input.fileId)) {
+      // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
+      return;
+    }
+    if (existing && existing.fileIds.length > 1) {
+      const remaining = existing.fileIds.filter((id) => id !== input.fileId);
+      if (remaining.length > 0) {
+        this.episodeCopies.set(
+          key,
+          this.normalizeEpisodeCopy(existing, existing.fileStatus, input.verifiedAt, {
+            fileIds: remaining,
+          }),
+        );
+        return;
+      }
+    }
+    await this.setEpisodeCopyFileStatus({
+      trackedSeasonId: input.trackedSeasonId,
+      episodeCode: input.episodeCode,
+      storageId: input.storageId,
+      fileStatus: "missing_on_drive",
+      verifiedAt: input.verifiedAt,
+    });
+  }
+
+  async setEpisodeCopyFileStatus(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileStatus: EpisodeCopyFileStatus;
+    verifiedAt: string;
+  }): Promise<void> {
+    const key = this.episodeCopyKey(input.trackedSeasonId, input.episodeCode, input.storageId);
+    const existing = this.episodeCopies.get(key);
+    const base: EpisodeCopy = existing ?? {
+      trackedSeasonId: input.trackedSeasonId,
+      episodeCode: input.episodeCode,
+      storageId: input.storageId,
+      fileIds: [],
+      sizeBytes: null,
+      quality: null,
+      runId: "",
+      recordedAt: input.verifiedAt,
+    };
+    this.episodeCopies.set(key, this.normalizeEpisodeCopy(base, input.fileStatus, input.verifiedAt));
   }
 
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
@@ -833,6 +1119,207 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
           a.storageId.localeCompare(b.storageId),
       )
       .map((c) => ({ ...c, fileIds: [...c.fileIds] }));
+  }
+
+  async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {
+    if (trackedSeasonIds.length === 0) return [];
+    const wanted = new Set(trackedSeasonIds);
+    return [...this.episodeCopies.values()]
+      .filter((c) => wanted.has(c.trackedSeasonId))
+      .sort(
+        (a, b) =>
+          a.trackedSeasonId.localeCompare(b.trackedSeasonId) ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.storageId.localeCompare(b.storageId),
+      )
+      .map((c) => ({ ...c, fileIds: [...c.fileIds] }));
+  }
+
+  async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
+    const key = playbackProgressKey(entry);
+    this.playbackProgress.set(key, {
+      accountId: entry.accountId,
+      tmdbId: Math.trunc(entry.tmdbId),
+      mediaType: entry.mediaType,
+      seasonNumber: Math.trunc(entry.seasonNumber),
+      episodeNumber: Math.trunc(entry.episodeNumber),
+      positionTicks: Math.max(0, Math.trunc(entry.positionTicks)),
+      durationTicks: Math.max(0, Math.trunc(entry.durationTicks)),
+      played: Boolean(entry.played),
+      playCount: Math.max(0, Math.trunc(entry.playCount)),
+      lastPlayedAt: entry.lastPlayedAt,
+    });
+  }
+
+  async getPlaybackProgress(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeNumber: number;
+  }): Promise<PlaybackProgress | null> {
+    const found = this.playbackProgress.get(playbackProgressKey(input));
+    return found ? { ...found } : null;
+  }
+
+  async listPlaybackProgress(
+    accountId: string,
+    filter?: { tmdbId?: number; mediaType?: MediaType },
+  ): Promise<PlaybackProgress[]> {
+    return [...this.playbackProgress.values()]
+      .filter((entry) => {
+        if (entry.accountId !== accountId) return false;
+        if (filter?.tmdbId !== undefined && entry.tmdbId !== Math.trunc(filter.tmdbId)) return false;
+        if (filter?.mediaType !== undefined && entry.mediaType !== filter.mediaType) return false;
+        return true;
+      })
+      .sort((a, b) => b.lastPlayedAt.localeCompare(a.lastPlayedAt))
+      .map((entry) => ({ ...entry }));
+  }
+
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    let existingForEpisodeCount = 0;
+    for (const existing of this.localSubtitles.values()) {
+      if (
+        existing.accountId === entry.accountId &&
+        existing.tmdbId === tmdbId &&
+        existing.mediaType === entry.mediaType &&
+        existing.seasonNumber === seasonNumber &&
+        existing.episodeCode === entry.episodeCode
+      ) {
+        existingForEpisodeCount += 1;
+        if (existing.sha256 === entry.sha256) {
+          return { subtitle: { ...existing }, deduplicated: true };
+        }
+      }
+    }
+    if (this.localSubtitles.has(entry.id)) {
+      throw new Error(`LOCAL_SUBTITLE_DUPLICATE_ID: subtitle id ${entry.id} already exists`);
+    }
+    if (options?.maxPerEpisode !== undefined && existingForEpisodeCount >= options.maxPerEpisode) {
+      throw new Error(
+        `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+      );
+    }
+    const stored: LocalSubtitle = {
+      ...entry,
+      tmdbId,
+      seasonNumber,
+      sizeBytes: Math.max(0, Math.trunc(entry.sizeBytes)),
+    };
+    this.localSubtitles.set(stored.id, stored);
+    return { subtitle: { ...stored }, deduplicated: false };
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    const tmdbId = Math.trunc(input.tmdbId);
+    const seasonFilter = input.seasonNumber === undefined ? undefined : Math.trunc(input.seasonNumber);
+    return [...this.localSubtitles.values()]
+      .filter((row) => {
+        if (row.accountId !== input.accountId) return false;
+        if (row.tmdbId !== tmdbId) return false;
+        if (row.mediaType !== input.mediaType) return false;
+        if (seasonFilter !== undefined && row.seasonNumber !== seasonFilter) return false;
+        if (input.episodeCode !== undefined && row.episodeCode !== input.episodeCode) return false;
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      )
+      .map((row) => ({ ...row }));
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    return { ...found };
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const found = this.localSubtitles.get(input.id);
+    if (!found || found.accountId !== input.accountId) return null;
+    this.localSubtitles.delete(input.id);
+    return { ...found };
+  }
+
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    const key = tmdbEnrichmentKey(input);
+    const found = this.tmdbEnrichments.get(key);
+    return found ? structuredClone(found) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentRecord[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push(structuredClone(record));
+      }
+    }
+    return out;
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const allowed = new Set(keys.map((k) => `${k.tmdbKind}:${Math.trunc(k.tmdbId)}`));
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const record of this.tmdbEnrichments.values()) {
+      if (allowed.has(`${record.tmdbKind}:${record.tmdbId}`)) {
+        out.push({
+          tmdbKind: record.tmdbKind,
+          tmdbId: record.tmdbId,
+          seasonNumber: record.seasonNumber,
+          ...(record.titleData?.status ? { status: record.titleData.status } : {}),
+          fetchedAt: record.fetchedAt,
+        });
+      }
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    const normalized: TmdbEnrichmentRecord =
+      record.seasonNumber === 0 && record.titleData
+        ? structuredClone({
+            tmdbKind: record.tmdbKind,
+            tmdbId: record.tmdbId,
+            seasonNumber: 0 as const,
+            titleData: record.titleData,
+            fetchedAt: record.fetchedAt,
+          })
+        : structuredClone({
+            tmdbKind: "tv" as const,
+            tmdbId: record.tmdbId,
+            seasonNumber: record.seasonNumber,
+            seasonData: record.seasonData!,
+            fetchedAt: record.fetchedAt,
+          });
+    this.tmdbEnrichments.set(tmdbEnrichmentKey(normalized), normalized);
   }
 
   async obtainedEpisodesForSeason(
@@ -1803,6 +2290,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return cloneWorkflowValue(out);
   }
 
+  async hasSeasonCompletionNotification(trackedSeasonId: string, accountId: string): Promise<boolean> {
+    return [...this.workflowRuns.values()].some(
+      (snapshot) =>
+        snapshot.workflowRun.trackedSeasonId === trackedSeasonId &&
+        (snapshot.accountId ?? DEFAULT_ACCOUNT_ID) === accountId &&
+        snapshot.notifications.some((notification) => notification.kind === "tracking_completed"),
+    );
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -2315,10 +2811,14 @@ export function claimableQueuedRuns(
 }
 
 export function compareTrackedSeasonStates(a: TrackedSeasonState, b: TrackedSeasonState): number {
+  // The same season on two drives ties on the first three keys; account and drive
+  // make the order total, so it never depends on the order rows were read in.
   return (
     a.title.title.localeCompare(b.title.title) ||
     a.season.seasonNumber - b.season.seasonNumber ||
-    a.season.id.localeCompare(b.season.id)
+    a.season.id.localeCompare(b.season.id) ||
+    a.accountId.localeCompare(b.accountId) ||
+    (a.connectedStorageId ?? "").localeCompare(b.connectedStorageId ?? "")
   );
 }
 
@@ -2358,4 +2858,22 @@ function uniqueWorks(rows: UserMessageScope[]): UserMessageScope[] {
   return [...seen.values()].sort(
     (a, b) => a.accountId.localeCompare(b.accountId) || a.drive.localeCompare(b.drive) || a.titleKey.localeCompare(b.titleKey),
   );
+}
+
+function playbackProgressKey(input: {
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  seasonNumber: number;
+  episodeNumber: number;
+}): string {
+  return `${input.accountId}\u0000${Math.trunc(input.tmdbId)}\u0000${input.mediaType}\u0000${Math.trunc(input.seasonNumber)}\u0000${Math.trunc(input.episodeNumber)}`;
+}
+
+function tmdbEnrichmentKey(input: {
+  tmdbKind: TmdbEnrichmentKind;
+  tmdbId: number;
+  seasonNumber: number;
+}): string {
+  return `${input.tmdbKind}\u0000${Math.trunc(input.tmdbId)}\u0000${Math.trunc(input.seasonNumber)}`;
 }

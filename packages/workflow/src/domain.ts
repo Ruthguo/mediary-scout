@@ -369,6 +369,8 @@ export interface NotificationReport {
   landingDir?: string;
   /** Short drive labels where files landed during this run (e.g. ["115"] or ["115", "123"]). */
   driveLabels?: string[];
+  /** Standing selection preference text that was active when the agent searched/picked for this run. */
+  selectionPreference?: string;
 }
 
 export interface NotificationEvent {
@@ -566,6 +568,12 @@ export interface DriveSpaceCacheEntry {
   probedAt: string;
 }
 
+/** Physical availability of one drive copy, decoupled from `EpisodeState.obtained`
+ *  (user intent / acquisition history). Marking a copy `missing_on_drive` hides it
+ *  from Virtual Emby playback and triggers cross-drive failover WITHOUT causing
+ *  daily patrol to re-download user-deleted files. */
+export type EpisodeCopyFileStatus = "present" | "missing_on_drive";
+
 /** One physical copy of an episode on a specific connected drive (`episode_copies`). */
 export interface EpisodeCopy {
   trackedSeasonId: string;
@@ -576,6 +584,306 @@ export interface EpisodeCopy {
   quality: string | null;
   runId: string;
   recordedAt: string;
+  /** Physical availability on this drive; legacy rows without it default to "present". */
+  fileStatus?: EpisodeCopyFileStatus;
+  /** ISO timestamp when physical availability was last verified/updated. */
+  verifiedAt?: string | null;
+}
+
+/** Per-account watch progress & played state, synced by Virtual Emby and shown in the UI. */
+export interface PlaybackProgress {
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  /** 1 for movies, 1..N for tv/anime. */
+  seasonNumber: number;
+  /** 1 for movies, 1..N for tv/anime. */
+  episodeNumber: number;
+  /** Playback position in Emby ticks (10,000,000 ticks = 1 second). */
+  positionTicks: number;
+  /** Total media duration in Emby ticks (0 when unknown). */
+  durationTicks: number;
+  played: boolean;
+  playCount: number;
+  lastPlayedAt: string;
+}
+
+export type LocalSubtitleSource = "assrt" | "upload";
+export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
+export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";
+
+/** An external subtitle stored on the server's local persistent volume (shared across all 6 drives). */
+export interface LocalSubtitle {
+  id: string;
+  accountId: string;
+  tmdbId: number;
+  mediaType: MediaType;
+  /** 0 for movies, >=1 for tv/anime. */
+  seasonNumber: number;
+  /** "MOVIE" for movies, "S01E01" etc. for tv/anime. */
+  episodeCode: string;
+  /** Sanitized display basename (e.g. "Breaking.Bad.S01E01.chs.ass"). */
+  fileName: string;
+  /** Safe relative path under the local subtitles root directory. */
+  storageKey: string;
+  ext: LocalSubtitleExt;
+  codec: LocalSubtitleCodec;
+  /** ISO-639-2 language code (e.g. "chi", "eng", "jpn", "und"). */
+  language: string;
+  /** Human-readable track title (e.g. "简英双语", "简体中文", "外挂字幕"). */
+  title: string;
+  isForced: boolean;
+  isHearingImpaired: boolean;
+  sizeBytes: number;
+  sha256: string;
+  source: LocalSubtitleSource;
+  sourceRef?: string;
+  createdAt: string;
+}
+
+export type TmdbEnrichmentKind = "movie" | "tv";
+
+export interface TmdbEnrichedPerson {
+  id: number;
+  name: string;
+  role: string;
+  type: "Actor" | "Director" | "Writer";
+  profilePath: string | null;
+}
+
+export interface TmdbTitleEnrichment {
+  overview?: string;
+  tagline?: string;
+  voteAverage?: number;
+  runtimeMinutes?: number;
+  releaseDate?: string;
+  /** Raw TMDB status (e.g. "Returning Series", "Ended", "Canceled", "Released"). */
+  status?: string;
+  genres: string[];
+  studios: string[];
+  people: TmdbEnrichedPerson[];
+}
+
+export interface TmdbEpisodeEnrichment {
+  episodeNumber: number;
+  name: string;
+  overview: string;
+  airDate: string | null;
+  runtimeMinutes: number | null;
+  stillPath: string | null;
+  voteAverage: number | null;
+}
+
+export interface TmdbSeasonEnrichment {
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  airDate: string | null;
+  posterPath: string | null;
+  episodes: TmdbEpisodeEnrichment[];
+}
+
+/** Cached TMDB cinema metadata persisted in Postgres/SQLite for Virtual Emby DTOs & artwork.
+ *  `seasonNumber === 0` stores title-level details + credits (`titleData`);
+ *  `seasonNumber >= 1` stores TV/anime season poster/overview + per-episode metadata (`seasonData`). */
+export type TmdbEnrichmentRecord =
+  | {
+      tmdbKind: TmdbEnrichmentKind;
+      tmdbId: number;
+      seasonNumber: 0;
+      titleData: TmdbTitleEnrichment;
+      seasonData?: undefined;
+      fetchedAt: string;
+    }
+  | {
+      tmdbKind: "tv";
+      tmdbId: number;
+      seasonNumber: number;
+      seasonData: TmdbSeasonEnrichment;
+      titleData?: undefined;
+      fetchedAt: string;
+    };
+
+/** Lightweight freshness projection for progressive background warming (avoids deserializing full payloads). */
+export interface TmdbEnrichmentMeta {
+  tmdbKind: TmdbEnrichmentKind;
+  tmdbId: number;
+  seasonNumber: number;
+  status?: string;
+  fetchedAt: string;
+}
+
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const m = ISO_TIMESTAMP_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  if (m[8] !== undefined && (Number(m[8]) > 23 || Number(m[9]) > 59)) {
+    return false;
+  }
+  // Verify exact calendar date (rejects rolled dates like Feb 30).
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() + 1 !== month || check.getUTCDate() !== day) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidTitleEnrichmentPayload(value: unknown): value is TmdbTitleEnrichment {
+  if (!isPlainObject(value)) return false;
+  for (const key of ["overview", "tagline", "releaseDate", "status"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") return false;
+  }
+  for (const key of ["voteAverage", "runtimeMinutes"] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return false;
+  }
+  if (!Array.isArray(value["genres"]) || !value["genres"].every((g) => typeof g === "string")) return false;
+  if (!Array.isArray(value["studios"]) || !value["studios"].every((s) => typeof s === "string")) return false;
+  if (!Array.isArray(value["people"])) return false;
+  for (const p of value["people"]) {
+    if (
+      !isPlainObject(p) ||
+      typeof p["id"] !== "number" ||
+      !Number.isInteger(p["id"]) ||
+      p["id"] <= 0 ||
+      typeof p["name"] !== "string" ||
+      typeof p["role"] !== "string" ||
+      (p["type"] !== "Actor" && p["type"] !== "Director" && p["type"] !== "Writer") ||
+      (p["profilePath"] !== null && typeof p["profilePath"] !== "string")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidSeasonEnrichmentPayload(value: unknown): value is TmdbSeasonEnrichment {
+  if (!isPlainObject(value)) return false;
+  if (
+    typeof value["seasonNumber"] !== "number" ||
+    !Number.isInteger(value["seasonNumber"]) ||
+    value["seasonNumber"] < 1 ||
+    typeof value["name"] !== "string" ||
+    typeof value["overview"] !== "string"
+  ) {
+    return false;
+  }
+  if (value["airDate"] !== null && typeof value["airDate"] !== "string") return false;
+  if (value["posterPath"] !== null && typeof value["posterPath"] !== "string") return false;
+  if (!Array.isArray(value["episodes"])) return false;
+  for (const ep of value["episodes"]) {
+    if (
+      !isPlainObject(ep) ||
+      typeof ep["episodeNumber"] !== "number" ||
+      !Number.isInteger(ep["episodeNumber"]) ||
+      ep["episodeNumber"] < 1 ||
+      typeof ep["name"] !== "string" ||
+      typeof ep["overview"] !== "string" ||
+      (ep["airDate"] !== null && typeof ep["airDate"] !== "string") ||
+      (ep["runtimeMinutes"] !== null &&
+        (typeof ep["runtimeMinutes"] !== "number" || !Number.isFinite(ep["runtimeMinutes"]))) ||
+      (ep["stillPath"] !== null && typeof ep["stillPath"] !== "string") ||
+      (ep["voteAverage"] !== null &&
+        (typeof ep["voteAverage"] !== "number" || !Number.isFinite(ep["voteAverage"])))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Validate and normalize a persisted `tmdb_enrichment_cache` row payload; returns null on corrupt shapes. */
+export function decodeTmdbEnrichmentRow(input: {
+  tmdbKind: unknown;
+  tmdbId: unknown;
+  seasonNumber: unknown;
+  payload: unknown;
+  fetchedAt: unknown;
+}): TmdbEnrichmentRecord | null {
+  if (input.tmdbKind !== "movie" && input.tmdbKind !== "tv") return null;
+  const tmdbId = Number(input.tmdbId);
+  const seasonNumber = Number(input.seasonNumber);
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
+    return null;
+  }
+  if (!isValidIsoTimestamp(input.fetchedAt)) {
+    return null;
+  }
+  let parsed: unknown = input.payload;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (seasonNumber === 0) {
+    if (!isValidTitleEnrichmentPayload(parsed)) return null;
+    return {
+      tmdbKind: input.tmdbKind,
+      tmdbId,
+      seasonNumber: 0,
+      titleData: parsed,
+      fetchedAt: input.fetchedAt,
+    };
+  }
+  if (
+    input.tmdbKind !== "tv" ||
+    !isValidSeasonEnrichmentPayload(parsed) ||
+    parsed.seasonNumber !== seasonNumber
+  ) {
+    return null;
+  }
+  return {
+    tmdbKind: "tv",
+    tmdbId,
+    seasonNumber,
+    seasonData: parsed,
+    fetchedAt: input.fetchedAt,
+  };
+}
+
+/** Reject malformed or mismatched `TmdbEnrichmentRecord` writes across all repository backends. */
+export function assertValidTmdbEnrichmentRecord(record: TmdbEnrichmentRecord): void {
+  const { tmdbId, seasonNumber } = record;
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) {
+    throw new Error("INVALID_TMDB_ENRICHMENT_KEY: tmdbId must be a positive integer and seasonNumber >= 0");
+  }
+  if (!isValidIsoTimestamp(record.fetchedAt)) {
+    throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: fetchedAt must be a valid ISO timestamp");
+  }
+  if (seasonNumber === 0) {
+    if (record.seasonData !== undefined || !record.titleData || !isValidTitleEnrichmentPayload(record.titleData)) {
+      throw new Error("INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber=0 requires valid titleData and no seasonData");
+    }
+  } else {
+    if (
+      record.tmdbKind !== "tv" ||
+      record.titleData !== undefined ||
+      !record.seasonData ||
+      !isValidSeasonEnrichmentPayload(record.seasonData) ||
+      record.seasonData.seasonNumber !== seasonNumber
+    ) {
+      throw new Error(
+        "INVALID_TMDB_ENRICHMENT_PAYLOAD: seasonNumber>=1 requires tmdbKind='tv', matching seasonData, and no titleData",
+      );
+    }
+  }
 }
 
 /** Cross-drive union summary for one episode of a tracked season (C9). */
@@ -588,6 +896,8 @@ export interface CrossDriveEpisodeOwnership {
     fileIds: string[];
     sizeBytes: number | null;
     quality: string | null;
+    fileStatus?: EpisodeCopyFileStatus;
+    verifiedAt?: string | null;
   }>;
 }
 
@@ -732,6 +1042,14 @@ export function buildCrossDriveEpisodeOwnership(input: {
   for (const c of input.copies) {
     copyByEpisodeAndDrive.set(`${c.episodeCode}::${c.storageId}`, c);
   }
+  const latestRecordedAtByDrive = new Map<string, string>();
+  for (const c of input.copies) {
+    if (!c.recordedAt) continue;
+    const prev = latestRecordedAtByDrive.get(c.storageId);
+    if (!prev || c.recordedAt > prev) {
+      latestRecordedAtByDrive.set(c.storageId, c.recordedAt);
+    }
+  }
 
   const byEpisode = new Map<string, CrossDriveEpisodeOwnership>();
   const bucketsSeen = new Set<string>();
@@ -762,6 +1080,12 @@ export function buildCrossDriveEpisodeOwnership(input: {
               fileIds: copy && copy.fileIds.length > 0 ? [...copy.fileIds] : [...ep.verifiedFileIds],
               sizeBytes: copy?.sizeBytes ?? null,
               quality: copy?.quality ?? null,
+              ...(copy?.fileStatus === "missing_on_drive"
+                ? {
+                    fileStatus: copy.fileStatus,
+                    ...(copy.verifiedAt ? { verifiedAt: copy.verifiedAt } : {}),
+                  }
+                : {}),
             });
           }
         }
@@ -800,10 +1124,37 @@ export function buildCrossDriveEpisodeOwnership(input: {
           fileIds: [...c.fileIds],
           sizeBytes: c.sizeBytes,
           quality: c.quality,
+          ...(c.fileStatus === "missing_on_drive"
+            ? {
+                fileStatus: c.fileStatus,
+                ...(c.verifiedAt ? { verifiedAt: c.verifiedAt } : {}),
+              }
+            : {}),
         });
       }
     }
   }
 
-  return [...byEpisode.values()].sort((a, b) => compareEpisodeCodes(a.episodeCode, b.episodeCode));
+  return [...byEpisode.values()]
+    .map((entry) => {
+      if (entry.drives.length <= 1 || latestRecordedAtByDrive.size === 0) {
+        return entry;
+      }
+      const sortedDrives = [...entry.drives].sort((a, b) => {
+        const recA =
+          copyByEpisodeAndDrive.get(`${entry.episodeCode}::${a.storageId}`)?.recordedAt ??
+          (byEpisode.size === 1 ? latestRecordedAtByDrive.get(a.storageId) : undefined) ??
+          "";
+        const recB =
+          copyByEpisodeAndDrive.get(`${entry.episodeCode}::${b.storageId}`)?.recordedAt ??
+          (byEpisode.size === 1 ? latestRecordedAtByDrive.get(b.storageId) : undefined) ??
+          "";
+        if (recA !== recB) {
+          return recB.localeCompare(recA);
+        }
+        return 0;
+      });
+      return { ...entry, drives: sortedDrives };
+    })
+    .sort((a, b) => compareEpisodeCodes(a.episodeCode, b.episodeCode));
 }

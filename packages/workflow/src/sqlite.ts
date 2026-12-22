@@ -2,7 +2,10 @@ import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -16,10 +19,20 @@ import type {
   CrossDriveEpisodeOwnership,
   DriveSpaceCacheEntry,
   EpisodeCopy,
+  EpisodeCopyFileStatus,
   EpisodeState,
+  LocalSubtitle,
+  LocalSubtitleCodec,
+  LocalSubtitleExt,
+  LocalSubtitleSource,
   MediaTitle,
+  MediaType,
   NotificationEvent,
+  PlaybackProgress,
   ResourceSnapshot,
+  TmdbEnrichmentKind,
+  TmdbEnrichmentMeta,
+  TmdbEnrichmentRecord,
   TrackedSeason,
   TransferAttempt,
   WorkflowKind,
@@ -190,6 +203,7 @@ export const SQLITE_SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
+  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
   CREATE TABLE IF NOT EXISTS dead_links (
     key text PRIMARY KEY,
     kind text NOT NULL,
@@ -232,6 +246,8 @@ export const SQLITE_SCHEMA = `
   CREATE INDEX IF NOT EXISTS user_messages_work ON user_messages (account_id, drive, title_key, status);
   CREATE INDEX IF NOT EXISTS user_messages_pending ON user_messages (status, urgent);
   CREATE INDEX IF NOT EXISTS user_messages_run ON user_messages (run_id);
+  CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
+  CREATE INDEX IF NOT EXISTS notifications_workflow_run ON notifications (workflow_run_id);
   CREATE TABLE IF NOT EXISTS pending_replacements (
     account_id text NOT NULL,
     drive text NOT NULL DEFAULT '',
@@ -312,7 +328,56 @@ export const SQLITE_SCHEMA = `
     quality text,
     run_id text NOT NULL,
     recorded_at text NOT NULL,
+    file_status text NOT NULL DEFAULT 'present',
+    verified_at text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
+  );
+  CREATE TABLE IF NOT EXISTS playback_progress (
+    account_id text NOT NULL,
+    tmdb_id integer NOT NULL,
+    media_type text NOT NULL,
+    season_number integer NOT NULL,
+    episode_number integer NOT NULL,
+    position_ticks integer NOT NULL DEFAULT 0,
+    duration_ticks integer NOT NULL DEFAULT 0,
+    played integer NOT NULL DEFAULT 0,
+    play_count integer NOT NULL DEFAULT 0,
+    last_played_at text NOT NULL,
+    PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
+  CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS local_subtitles (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    tmdb_id integer NOT NULL,
+    media_type text NOT NULL,
+    season_number integer NOT NULL,
+    episode_code text NOT NULL,
+    file_name text NOT NULL,
+    storage_key text NOT NULL,
+    ext text NOT NULL,
+    codec text NOT NULL,
+    language text NOT NULL,
+    title text NOT NULL,
+    is_forced integer NOT NULL DEFAULT 0,
+    is_hearing_impaired integer NOT NULL DEFAULT 0,
+    size_bytes integer NOT NULL DEFAULT 0,
+    sha256 text NOT NULL,
+    source text NOT NULL,
+    source_ref text,
+    created_at text NOT NULL,
+    UNIQUE (account_id, tmdb_id, media_type, season_number, episode_code, sha256)
+  );
+  CREATE INDEX IF NOT EXISTS local_subtitles_account_item
+    ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
+  CREATE TABLE IF NOT EXISTS tmdb_enrichment_cache (
+    tmdb_kind text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer NOT NULL,
+    payload text NOT NULL,
+    fetched_at text NOT NULL,
+    PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
   );
   INSERT INTO accounts (id, username, password_hash, is_owner, created_at)
     VALUES ('acct_default', 'default', '', 1, '1970-01-01T00:00:00.000Z')
@@ -347,6 +412,22 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SQLITE_SCHEMA);
+    this.ensureMigrations();
+  }
+
+  /** Idempotent column migrations for existing on-disk SQLite databases (e.g. Electron installs). */
+  private ensureMigrations(): void {
+    const copyCols = new Set(
+      (this.db.prepare("PRAGMA table_info(episode_copies)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!copyCols.has("file_status")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN file_status text NOT NULL DEFAULT 'present'");
+    }
+    if (!copyCols.has("verified_at")) {
+      this.db.exec("ALTER TABLE episode_copies ADD COLUMN verified_at text");
+    }
   }
 
   close(): void {
@@ -1397,6 +1478,17 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async hasSeasonCompletionNotification(trackedSeasonId: string, accountId: string): Promise<boolean> {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS found FROM notifications n JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+          "WHERE wr.tracked_season_id = ? AND wr.account_id = ? " +
+          "AND json_extract(n.payload, '$.kind') = 'tracking_completed' LIMIT 1",
+      )
+      .get(trackedSeasonId, accountId);
+    return row !== undefined;
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -1487,6 +1579,24 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .run(key, value);
   }
 
+  async setSettingIfAbsent(key: string, value: string): Promise<string> {
+    return this.db.transaction(() => {
+      this.db
+        .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING")
+        .run(key, value);
+      const row = this.db.prepare("SELECT value FROM app_settings WHERE key = ?").get(key) as
+        | { value: string }
+        | undefined;
+      if (row && row.value.trim().length > 0) {
+        return row.value;
+      }
+      this.db
+        .prepare("INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+        .run(key, value);
+      return value;
+    })();
+  }
+
   async deleteSetting(key: string): Promise<void> {
     this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
   }
@@ -1504,6 +1614,79 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
       )
       .run(accountId, key, value);
+  }
+
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
+    if (expectedValue === null) {
+      const res = this.db
+        .prepare(
+          "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO NOTHING",
+        )
+        .run(accountId, key, nextValue);
+      return Number(res.changes ?? 0) === 1;
+    }
+    const res = this.db
+      .prepare(
+        "UPDATE account_settings SET value = ? WHERE account_id = ? AND key = ? AND value = ? AND value != ?",
+      )
+      .run(nextValue, accountId, key, expectedValue, nextValue);
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
+    return this.db.transaction(() => {
+      this.db
+        .prepare("INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO NOTHING")
+        .run(accountId, key, value);
+      const row = this.db
+        .prepare("SELECT value FROM account_settings WHERE account_id = ? AND key = ?")
+        .get(accountId, key) as { value: string } | undefined;
+      if (row && row.value.trim().length > 0) {
+        return row.value;
+      }
+      this.db
+        .prepare(
+          "INSERT INTO account_settings (account_id, key, value) VALUES (?, ?, ?) ON CONFLICT (account_id, key) DO UPDATE SET value = excluded.value",
+        )
+        .run(accountId, key, value);
+      return value;
+    })();
+  }
+
+  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+    const rows = this.db
+      .prepare(
+        "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
+          "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
+          "WHERE s.key = ? AND s.value = ? LIMIT 2",
+      )
+      .all(key, value) as Array<{
+      id: string;
+      username: string;
+      password_hash: string;
+      group_id: string | null;
+      is_owner: number;
+      created_at: string;
+    }>;
+    // Fail closed if duplicate setting values match multiple accounts.
+    if (rows.length !== 1) return null;
+    const row = rows[0]!;
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      passwordHash: String(row.password_hash),
+      groupId: row.group_id ?? null,
+      isOwner: Boolean(row.is_owner),
+      createdAt: String(row.created_at),
+    };
   }
 
   async backfillConnectedStorageId(): Promise<number> {
@@ -1843,13 +2026,30 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async upsertEpisodeCopies(copies: readonly EpisodeCopy[]): Promise<void> {
     if (copies.length === 0) return;
     const stmt = this.db.prepare(
-      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
         "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-        "file_ids = excluded.file_ids, size_bytes = excluded.size_bytes, quality = excluded.quality, run_id = excluded.run_id, recorded_at = excluded.recorded_at",
+        // Unknown facts (no file ids, no size, no quality) never erase known ones.
+        "file_ids = CASE WHEN json_array_length(excluded.file_ids) > 0 THEN excluded.file_ids ELSE episode_copies.file_ids END, " +
+        "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
+        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "run_id = excluded.run_id, recorded_at = excluded.recorded_at, " +
+        // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
+        // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
+        "file_status = CASE " +
+        "  WHEN ? IS NOT NULL THEN ? " +
+        "  WHEN json_array_length(excluded.file_ids) = 0 OR episode_copies.file_ids = excluded.file_ids THEN episode_copies.file_status " +
+        "  ELSE 'present' END, " +
+        "verified_at = CASE " +
+        "  WHEN ? IS NOT NULL THEN ? " +
+        "  WHEN ? IS NOT NULL THEN NULL " +
+        "  WHEN json_array_length(excluded.file_ids) = 0 OR episode_copies.file_ids = excluded.file_ids THEN episode_copies.verified_at " +
+        "  ELSE NULL END",
     );
     const tx = this.db.transaction(() => {
       for (const copy of copies) {
+        const explicitStatus = copy.fileStatus ?? null;
+        const explicitVerifiedAt = copy.verifiedAt ?? null;
         stmt.run(
           copy.trackedSeasonId,
           copy.episodeCode,
@@ -1859,16 +2059,136 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           copy.quality,
           copy.runId,
           copy.recordedAt,
+          explicitStatus,
+          explicitVerifiedAt,
+          explicitStatus,
+          explicitStatus,
+          explicitVerifiedAt,
+          explicitVerifiedAt,
+          explicitStatus,
         );
       }
     });
     tx();
   }
 
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    const stmt = this.db.prepare(
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+    );
+    let inserted = 0;
+    const tx = this.db.transaction(() => {
+      for (const copy of copies) {
+        const res = stmt.run(
+          copy.trackedSeasonId,
+          copy.episodeCode,
+          copy.storageId,
+          JSON.stringify(copy.fileIds),
+          copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+          copy.quality,
+          copy.runId,
+          copy.recordedAt,
+          copy.fileStatus ?? null,
+          copy.verifiedAt ?? null,
+        );
+        inserted += Number(res.changes ?? 0);
+      }
+    });
+    tx();
+    return inserted;
+  }
+
+  async markEpisodeCopyFileMissing(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileId: string;
+    verifiedAt: string;
+  }): Promise<void> {
+    this.db.transaction(() => {
+      const row = this.db
+        .prepare(
+          "SELECT file_ids FROM episode_copies WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
+        )
+        .get(input.trackedSeasonId, input.episodeCode, input.storageId) as { file_ids: string } | undefined;
+      if (row) {
+        let fileIds: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(row.file_ids);
+          if (Array.isArray(parsed)) fileIds = parsed.map(String);
+        } catch {
+          fileIds = [];
+        }
+        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
+          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
+          return;
+        }
+        if (fileIds.length > 1) {
+          const remaining = fileIds.filter((id) => id !== input.fileId);
+          if (remaining.length > 0) {
+            this.db
+              .prepare(
+                "UPDATE episode_copies SET file_ids = ?, verified_at = ? WHERE tracked_season_id = ? AND episode_code = ? AND storage_id = ?",
+              )
+              .run(
+                JSON.stringify(remaining),
+                input.verifiedAt,
+                input.trackedSeasonId,
+                input.episodeCode,
+                input.storageId,
+              );
+            return;
+          }
+        }
+      }
+      this.db
+        .prepare(
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+            "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, 'missing_on_drive', ?) " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+            "file_status = 'missing_on_drive', verified_at = excluded.verified_at",
+        )
+        .run(
+          input.trackedSeasonId,
+          input.episodeCode,
+          input.storageId,
+          input.verifiedAt,
+          input.verifiedAt,
+        );
+    })();
+  }
+
+  async setEpisodeCopyFileStatus(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileStatus: EpisodeCopyFileStatus;
+    verifiedAt: string;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+          "VALUES (?, ?, ?, '[]', NULL, NULL, '', ?, ?, ?) " +
+          "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+          "file_status = excluded.file_status, verified_at = excluded.verified_at",
+      )
+      .run(
+        input.trackedSeasonId,
+        input.episodeCode,
+        input.storageId,
+        input.verifiedAt,
+        input.fileStatus,
+        input.verifiedAt,
+      );
+  }
+
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     const rows = this.db
       .prepare(
-        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at " +
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
           "FROM episode_copies WHERE tracked_season_id = ? ORDER BY episode_code, storage_id",
       )
       .all(trackedSeasonId) as Array<{
@@ -1880,26 +2200,331 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       quality: string | null;
       run_id: string;
       recorded_at: string;
+      file_status: string | null;
+      verified_at: string | null;
     }>;
-    return rows.map((row) => {
-      let fileIds: string[] = [];
-      try {
-        const parsed: unknown = JSON.parse(row.file_ids);
-        if (Array.isArray(parsed)) fileIds = parsed.map(String);
-      } catch {
-        fileIds = [];
+    return rows.map((row) => mapSqliteEpisodeCopyRow(row));
+  }
+
+  async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {
+    if (trackedSeasonIds.length === 0) return [];
+    const placeholders = trackedSeasonIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+          `FROM episode_copies WHERE tracked_season_id IN (${placeholders}) ORDER BY tracked_season_id, episode_code, storage_id`,
+      )
+      .all(...trackedSeasonIds) as Array<{
+      tracked_season_id: string;
+      episode_code: string;
+      storage_id: string;
+      file_ids: string;
+      size_bytes: number | null;
+      quality: string | null;
+      run_id: string;
+      recorded_at: string;
+      file_status: string | null;
+      verified_at: string | null;
+    }>;
+    return rows.map((row) => mapSqliteEpisodeCopyRow(row));
+  }
+
+  async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
+    this.db
+      .prepare(
+        "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+          "position_ticks = excluded.position_ticks, duration_ticks = excluded.duration_ticks, " +
+          "played = excluded.played, play_count = excluded.play_count, last_played_at = excluded.last_played_at",
+      )
+      .run(
+        entry.accountId,
+        Math.trunc(entry.tmdbId),
+        entry.mediaType,
+        Math.trunc(entry.seasonNumber),
+        Math.trunc(entry.episodeNumber),
+        Math.max(0, Math.trunc(entry.positionTicks)),
+        Math.max(0, Math.trunc(entry.durationTicks)),
+        entry.played ? 1 : 0,
+        Math.max(0, Math.trunc(entry.playCount)),
+        entry.lastPlayedAt,
+      );
+  }
+
+  async getPlaybackProgress(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeNumber: number;
+  }): Promise<PlaybackProgress | null> {
+    const row = this.db
+      .prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+          "FROM playback_progress WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_number = ?",
+      )
+      .get(
+        input.accountId,
+        Math.trunc(input.tmdbId),
+        input.mediaType,
+        Math.trunc(input.seasonNumber),
+        Math.trunc(input.episodeNumber),
+      ) as SqlitePlaybackProgressRow | undefined;
+    return row ? mapSqlitePlaybackProgressRow(row) : null;
+  }
+
+  async listPlaybackProgress(
+    accountId: string,
+    filter?: { tmdbId?: number; mediaType?: MediaType },
+  ): Promise<PlaybackProgress[]> {
+    const clauses = ["account_id = ?"];
+    const params: Array<string | number> = [accountId];
+    if (filter?.mediaType !== undefined) {
+      clauses.push("media_type = ?");
+      params.push(filter.mediaType);
+    }
+    if (filter?.tmdbId !== undefined) {
+      clauses.push("tmdb_id = ?");
+      params.push(Math.trunc(filter.tmdbId));
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+          `FROM playback_progress WHERE ${clauses.join(" AND ")} ORDER BY last_played_at DESC`,
+      )
+      .all(...params) as SqlitePlaybackProgressRow[];
+    return rows.map((row) => mapSqlitePlaybackProgressRow(row));
+  }
+
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    const sizeBytes = Math.max(0, Math.trunc(entry.sizeBytes));
+    const cols =
+      "id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at";
+    const tx = this.db.transaction((): { subtitle: LocalSubtitle; deduplicated: boolean } => {
+      const existing = this.db
+        .prepare(
+          `SELECT ${cols} FROM local_subtitles ` +
+            "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_code = ? AND sha256 = ?",
+        )
+        .get(entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256) as
+        | SqliteLocalSubtitleRow
+        | undefined;
+      if (existing) {
+        return { subtitle: mapSqliteLocalSubtitleRow(existing), deduplicated: true };
       }
+      if (options?.maxPerEpisode !== undefined) {
+        const countRow = this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM local_subtitles " +
+              "WHERE account_id = ? AND tmdb_id = ? AND media_type = ? AND season_number = ? AND episode_code = ?",
+          )
+          .get(entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode) as { cnt: number };
+        if (Number(countRow.cnt) >= options.maxPerEpisode) {
+          throw new Error(
+            `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+          );
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO local_subtitles (${cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          entry.id,
+          entry.accountId,
+          tmdbId,
+          entry.mediaType,
+          seasonNumber,
+          entry.episodeCode,
+          entry.fileName,
+          entry.storageKey,
+          entry.ext,
+          entry.codec,
+          entry.language,
+          entry.title,
+          entry.isForced ? 1 : 0,
+          entry.isHearingImpaired ? 1 : 0,
+          sizeBytes,
+          entry.sha256,
+          entry.source,
+          entry.sourceRef ?? null,
+          entry.createdAt,
+        );
       return {
-        trackedSeasonId: String(row.tracked_season_id),
-        episodeCode: String(row.episode_code),
-        storageId: String(row.storage_id),
-        fileIds,
-        sizeBytes: row.size_bytes === null || row.size_bytes === undefined ? null : Number(row.size_bytes),
-        quality: row.quality ?? null,
-        runId: String(row.run_id),
-        recordedAt: String(row.recorded_at),
+        subtitle: { ...entry, tmdbId, seasonNumber, sizeBytes },
+        deduplicated: false,
       };
     });
+    return tx();
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    const clauses = ["account_id = ?", "media_type = ?", "tmdb_id = ?"];
+    const params: Array<string | number> = [input.accountId, input.mediaType, Math.trunc(input.tmdbId)];
+    if (input.seasonNumber !== undefined) {
+      clauses.push("season_number = ?");
+      params.push(Math.trunc(input.seasonNumber));
+    }
+    if (input.episodeCode !== undefined) {
+      clauses.push("episode_code = ?");
+      params.push(input.episodeCode);
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          `FROM local_subtitles WHERE ${clauses.join(" AND ")}`,
+      )
+      .all(...params) as SqliteLocalSubtitleRow[];
+    return rows
+      .map((row) => mapSqliteLocalSubtitleRow(row))
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      );
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const row = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          "FROM local_subtitles WHERE account_id = ? AND id = ?",
+      )
+      .get(input.accountId, input.id) as SqliteLocalSubtitleRow | undefined;
+    return row ? mapSqliteLocalSubtitleRow(row) : null;
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    const row = this.db
+      .prepare(
+        "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+          "FROM local_subtitles WHERE account_id = ? AND id = ?",
+      )
+      .get(input.accountId, input.id) as SqliteLocalSubtitleRow | undefined;
+    if (!row) return null;
+    this.db.prepare("DELETE FROM local_subtitles WHERE account_id = ? AND id = ?").run(input.accountId, input.id);
+    return mapSqliteLocalSubtitleRow(row);
+  }
+
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    const row = this.db
+      .prepare(
+        "SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at " +
+          "FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id = ? AND season_number = ?",
+      )
+      .get(input.tmdbKind, Math.trunc(input.tmdbId), Math.trunc(input.seasonNumber)) as
+      | SqliteTmdbEnrichmentRow
+      | undefined;
+    return row ? mapSqliteTmdbEnrichmentRow(row) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    const byKind: Array<{ kind: TmdbEnrichmentKind; ids: number[] }> = [
+      { kind: "movie", ids: [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))] },
+      { kind: "tv", ids: [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))] },
+    ];
+    const out: TmdbEnrichmentRecord[] = [];
+    const CHUNK = 400;
+    for (const group of byKind) {
+      for (let i = 0; i < group.ids.length; i += CHUNK) {
+        const slice = group.ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        const rows = this.db
+          .prepare(
+            `SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders})`,
+          )
+          .all(group.kind, ...slice) as SqliteTmdbEnrichmentRow[];
+        for (const row of rows) {
+          const mapped = mapSqliteTmdbEnrichmentRow(row);
+          if (mapped) out.push(mapped);
+        }
+      }
+    }
+    return out;
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    const byKind: Array<{ kind: TmdbEnrichmentKind; ids: number[] }> = [
+      { kind: "movie", ids: [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))] },
+      { kind: "tv", ids: [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))] },
+    ];
+    const out: TmdbEnrichmentMeta[] = [];
+    const CHUNK = 400;
+    for (const group of byKind) {
+      for (let i = 0; i < group.ids.length; i += CHUNK) {
+        const slice = group.ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        const rows = this.db
+          .prepare(
+            `SELECT tmdb_kind, tmdb_id, season_number, ` +
+              `CASE WHEN json_valid(payload) = 1 AND json_type(payload, '$.status') = 'text' THEN json_extract(payload, '$.status') ELSE NULL END AS status, fetched_at ` +
+              `FROM tmdb_enrichment_cache WHERE tmdb_kind = ? AND tmdb_id IN (${placeholders}) AND ` +
+              `CASE WHEN json_valid(payload) = 1 THEN (` +
+              `(season_number = 0 AND json_type(payload, '$.genres') = 'array' AND json_type(payload, '$.studios') = 'array' AND json_type(payload, '$.people') = 'array' AND (json_type(payload, '$.status') IS NULL OR json_type(payload, '$.status') = 'text')) ` +
+              `OR (season_number > 0 AND tmdb_kind = 'tv' AND json_type(payload, '$.episodes') = 'array' AND json_type(payload, '$.seasonNumber') IN ('integer', 'real') AND json_extract(payload, '$.seasonNumber') = season_number)` +
+              `) ELSE 0 END = 1`,
+          )
+          .all(group.kind, ...slice) as Array<{
+          tmdb_kind: string;
+          tmdb_id: number;
+          season_number: number;
+          status: string | null;
+          fetched_at: string;
+        }>;
+        for (const row of rows) {
+          if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+          const tmdbId = Number(row.tmdb_id);
+          const seasonNumber = Number(row.season_number);
+          if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+          out.push({
+            tmdbKind: row.tmdb_kind,
+            tmdbId,
+            seasonNumber,
+            ...(typeof row.status === "string" && row.status ? { status: row.status } : {}),
+            fetchedAt: String(row.fetched_at),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    const seasonNumber = Math.trunc(record.seasonNumber);
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
+    this.db
+      .prepare(
+        "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
+          "VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT (tmdb_kind, tmdb_id, season_number) DO UPDATE SET " +
+          "payload = excluded.payload, fetched_at = excluded.fetched_at",
+      )
+      .run(record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, JSON.stringify(payload), record.fetchedAt);
   }
 
   async obtainedEpisodesForSeason(
@@ -2351,4 +2976,136 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .all(now) as { key: string }[];
     return rows.map((row) => String(row.key));
   }
+}
+
+interface SqliteEpisodeCopyRow {
+  tracked_season_id: string;
+  episode_code: string;
+  storage_id: string;
+  file_ids: string;
+  size_bytes: number | null;
+  quality: string | null;
+  run_id: string;
+  recorded_at: string;
+  file_status: string | null;
+  verified_at: string | null;
+}
+
+function mapSqliteEpisodeCopyRow(row: SqliteEpisodeCopyRow): EpisodeCopy {
+  let fileIds: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.file_ids);
+    if (Array.isArray(parsed)) fileIds = parsed.map(String);
+  } catch {
+    fileIds = [];
+  }
+  const out: EpisodeCopy = {
+    trackedSeasonId: String(row.tracked_season_id),
+    episodeCode: String(row.episode_code),
+    storageId: String(row.storage_id),
+    fileIds,
+    sizeBytes: row.size_bytes === null || row.size_bytes === undefined ? null : Number(row.size_bytes),
+    quality: row.quality ?? null,
+    runId: String(row.run_id),
+    recordedAt: String(row.recorded_at),
+  };
+  if (row.file_status === "missing_on_drive") {
+    out.fileStatus = "missing_on_drive";
+  }
+  if (row.verified_at) {
+    out.verifiedAt = String(row.verified_at);
+  }
+  return out;
+}
+
+interface SqlitePlaybackProgressRow {
+  account_id: string;
+  tmdb_id: number;
+  media_type: string;
+  season_number: number;
+  episode_number: number;
+  position_ticks: number;
+  duration_ticks: number;
+  played: number;
+  play_count: number;
+  last_played_at: string;
+}
+
+function mapSqlitePlaybackProgressRow(row: SqlitePlaybackProgressRow): PlaybackProgress {
+  return {
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeNumber: Number(row.episode_number),
+    positionTicks: Number(row.position_ticks),
+    durationTicks: Number(row.duration_ticks),
+    played: Boolean(row.played),
+    playCount: Number(row.play_count),
+    lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface SqliteLocalSubtitleRow {
+  id: string;
+  account_id: string;
+  tmdb_id: number;
+  media_type: string;
+  season_number: number;
+  episode_code: string;
+  file_name: string;
+  storage_key: string;
+  ext: string;
+  codec: string;
+  language: string;
+  title: string;
+  is_forced: number;
+  is_hearing_impaired: number;
+  size_bytes: number;
+  sha256: string;
+  source: string;
+  source_ref: string | null;
+  created_at: string;
+}
+
+function mapSqliteLocalSubtitleRow(row: SqliteLocalSubtitleRow): LocalSubtitle {
+  return {
+    id: String(row.id),
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeCode: String(row.episode_code),
+    fileName: String(row.file_name),
+    storageKey: String(row.storage_key),
+    ext: row.ext as LocalSubtitleExt,
+    codec: row.codec as LocalSubtitleCodec,
+    language: String(row.language),
+    title: String(row.title),
+    isForced: Boolean(row.is_forced),
+    isHearingImpaired: Boolean(row.is_hearing_impaired),
+    sizeBytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    source: row.source as LocalSubtitleSource,
+    ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
+interface SqliteTmdbEnrichmentRow {
+  tmdb_kind: string;
+  tmdb_id: number;
+  season_number: number;
+  payload: string;
+  fetched_at: string;
+}
+
+function mapSqliteTmdbEnrichmentRow(row: SqliteTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
+  return decodeTmdbEnrichmentRow({
+    tmdbKind: row.tmdb_kind,
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }

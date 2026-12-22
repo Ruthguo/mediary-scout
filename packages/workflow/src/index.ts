@@ -31,7 +31,10 @@ export * from "./replace-request.js";
 export * from "./jev-client.js";
 export * from "./jev-prefilter-provider.js";
 export * from "./tmdb-provider.js";
+export * from "./tmdb-enrichment.js";
 export * from "./subtitle-provider.js";
+export * from "./local-subtitles.js";
+export * from "./local-image-cache.js";
 export * from "./storage-115-executor.js";
 export * from "./pan115-cookie-client.js";
 export * from "./quark-cookie-client.js";
@@ -49,6 +52,10 @@ export * from "./pan123-storage-executor.js";
 export * from "./storage-brands.js";
 export * from "./storage-auth-error.js";
 export * from "./storage-executor-factory.js";
+export * from "./drive-download-cache.js";
+export * from "./virtual-emby.js";
+export * from "./virtual-emby-backfill.js";
+export * from "./virtual-emby-subtitles.js";
 export * from "./pan115-storage-factory.js";
 export * from "./queries.js";
 export * from "./search-view.js";
@@ -56,6 +63,8 @@ export * from "./web-search.js";
 export * from "./natural-language-search.js";
 export * from "./runtime-policy.js";
 export * from "./notify.js";
+export * from "./media-server-refresh.js";
+export * from "./selection-preference.js";
 export * from "./pan115-qrcode-login.js";
 export * from "./acquisition-v2/storage-115-simulator.js";
 export * from "./acquisition-v2/fake-provider.js";
@@ -87,3 +96,8 @@ export * from "./acquisition-v2/stub-model.js";
 export * from "./runner-v2.js";
 export * from "./staging-janitor.js";
 export * from "./staging-recovery.js";
+export {
+  assertSafeExternalHttpUrl,
+  createGuardedDnsLookup,
+  isPrivateOrReservedIp,
+} from "./safe-external-url.js";

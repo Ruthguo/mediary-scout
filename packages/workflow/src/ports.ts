@@ -29,6 +29,48 @@ export interface DriveSpaceInfo {
   usedBytes: number;
 }
 
+/** Playable direct download link resolved from a cloud drive for a single file id. */
+export interface DriveDownloadLink {
+  /** Final CDN URL (HTTP 302 target when supportsRedirect=true, or upstream proxy URL when false). */
+  url: string;
+  /** HTTP headers required to fetch `url` (e.g. Cookie/Referer/User-Agent for Quark/UC, or User-Agent for 115). */
+  headers: Record<string, string>;
+  /** True when the player can follow an HTTP 302 redirect directly to `url` (115/123/光鸭/天翼).
+   *  False when the CDN requires drive cookies/referer/UA and must be streamed via Range proxy (夸克/UC). */
+  supportsRedirect: boolean;
+  /** True when `url` is cryptographically bound to the caller's User-Agent (115). */
+  userAgentBound?: boolean;
+  /** Optional file name reported by the drive. */
+  fileName?: string;
+  /** Optional file size in bytes reported by the drive. */
+  fileSize?: number;
+  /** Optional media duration in seconds reported by the drive (e.g. 115 play_long). */
+  durationSeconds?: number;
+  /** Recommended cache TTL in milliseconds for this resolved link. */
+  ttlMs?: number;
+}
+
+/**
+ * Thrown when a previously recorded file_id no longer exists on its cloud drive
+ * (deleted or moved to recycle bin by the user). Distinct from transient errors
+ * and brand auth errors so playback can lazily mark ONLY that drive copy as
+ * `missing_on_drive` and automatically fail over to a sibling drive copy.
+ */
+export class DriveFileNotFoundError extends Error {
+  readonly provider: string;
+  readonly fileId: string;
+  constructor(provider: string, fileId: string, detail?: string) {
+    super(`DRIVE_FILE_NOT_FOUND(${provider} fileId=${fileId})${detail ? `: ${detail}` : ""}`);
+    this.name = "DriveFileNotFoundError";
+    this.provider = provider;
+    this.fileId = fileId;
+  }
+}
+
+export function isDriveFileNotFoundError(error: unknown): error is DriveFileNotFoundError {
+  return error instanceof DriveFileNotFoundError;
+}
+
 /** One active drive available to a unified multi-drive acquisition run, ordered by
  *  the user's preference (`drive_order` setting, falling back to `created_at`). */
 export interface AcquisitionDriveContext {
@@ -89,29 +131,12 @@ export interface StorageExecutor {
   /** Run `fn` on the harness cleanup reserve. Executors without a per-run budget
    *  omit it; withStagingCleanup uses it when present. */
   withCleanupBudget?<T>(fn: () => Promise<T>): Promise<T>;
-  /** Subtitle direct-link landing. Submits the http url as a drive offline task
-   *  and confirms the named file landed via listTree (NOT listVideoFiles —
-   *  subtitle extensions are invisible to that path). Optional AND the
-   *  capability gate: the orchestrator enables the whole subtitle flow iff this
-   *  method exists on the executor (today 115 / 光鸭 / 123 implement it; 夸克 and
-   *  天翼 have no offline-download API — implementing it lights subtitles up with
-   *  zero other wiring). */
-  transferSubtitleUrl?(input: {
-    url: string;
-    filename: string;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt>;
-  /** Batch subtitle landing — submits EVERY file up front and confirms landings
-   *  with ONE directory listing per poll round for all of them. Brands whose
-   *  per-file cost is dominated by the landing poll (115: the 2026-09-20 LIAR GAME
-   *  run spent 260 of 300 calls on one 22-file package) implement it; the V2
-   *  adapter uses it when present and otherwise loops transferSubtitleUrl. Returns
-   *  one attempt per input file, in input order. Optional: the capability gate stays
-   *  transferSubtitleUrl. */
-  transferSubtitleUrls?(input: {
-    files: Array<{ url: string; filename: string }>;
-    directoryId: string;
-    workflowRunId: string;
-  }): Promise<TransferAttempt[]>;
+  /** Resolve a playable direct download URL for a single file id on this drive.
+   *  Throws DriveFileNotFoundError if the file was deleted/trashed on the drive,
+   *  and the brand's auth error if the credential expired. */
+  getDownloadUrl?(input: {
+    fileId: string;
+    userAgent?: string;
+    signal?: AbortSignal;
+  }): Promise<DriveDownloadLink>;
 }

@@ -1,5 +1,6 @@
 import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agent-memory.js";
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
+import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
 import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
@@ -35,9 +36,11 @@ import { budgetSoftThreshold } from "./agent-loop-guards.js";
 import { TaskSandbox } from "./sandbox.js";
 import { JANITOR_LIST_DEPTH } from "../staging-depth.js";
 import { AssrtSubtitleProvider, type AssrtProviderPort } from "../subtitle-provider.js";
+import type { LocalSubtitleLandingPort } from "../local-subtitles.js";
 import { JevPrefilterProvider } from "../jev-prefilter-provider.js";
 import type { JevJudge, JevJudgeTarget } from "../jev-judge.js";
 import type { SearchProfile } from "./search-profile.js";
+import { cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
 import {
   needForMovie,
   needForTvTarget,
@@ -84,6 +87,8 @@ export interface RunAcquisitionV2Request {
   searchHints?: string;
   /** Rendered quality-preference guidance (召回后选片优先级), injected into the prompt. */
   qualityGuidance?: string;
+  /** User-authored standing selection preference (Settings → 获取偏好 → 选源要求). */
+  selectionPreference?: string;
   /** The task's fine-grained search profile — enables the anime taboo-keyword
    *  validator (warnings only, never blocking). 病2b。 */
   searchProfile?: SearchProfile;
@@ -92,14 +97,17 @@ export interface RunAcquisitionV2Request {
   /** Filters known-dead candidates from search results before the agent sees them,
    *  and records newly-proven-dead links from failed transfers (#15). */
   deadLinkStore?: DeadLinkStore;
-  /** assrt token (Settings → 字幕来源). When set AND origin is non-CN AND the
-   *  drive is 115, the orchestrator pre-warms a subtitle snapshot and the agent
-   *  gets viewSubtitleSnapshot/transferSubtitle tools. Undefined/empty = no
+  /** assrt token (Settings → 字幕来源). When set AND origin is non-CN AND a
+   *  localSubtitlePort is configured, the orchestrator pre-warms a subtitle
+   *  snapshot and the agent gets viewSubtitleSnapshot/transferSubtitle tools
+   *  across ALL 6 drives (zero cloud drive API calls). Undefined/empty = no
    *  subtitle flow (the agent never sees those tools). */
   assrtToken?: string;
   /** Injectable assrt provider (tests pass a spy). When absent, the orchestrator
    *  builds a real AssrtSubtitleProvider from assrtToken. */
   assrtProvider?: AssrtProviderPort;
+  /** Local persistent-volume subtitle landing port (shared across all 6 drives). */
+  localSubtitlePort?: LocalSubtitleLandingPort;
   /** Optional Jev candidate prefilter. When present, request.provider is wrapped so
    *  the pre-warm AND every agent search are judged before the agent sees them.
    *  Absent = bare provider, byte-identical to before. Tests pass a spy. */
@@ -206,6 +214,8 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
       label?: string;
       linkKey?: string | null;
       sizeBytes?: number;
+      driveId?: string;
+      driveLabel?: string;
       note: string;
     }>;
     /** The copies this run rejected that were not on the list yet (by episode, name and size) —
@@ -412,6 +422,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       ? {}
       : { presearchRetryDelayMs: request.presearchRetryDelayMs }),
     ...(request.searchProfile === undefined ? {} : { searchProfile: request.searchProfile }),
+    ...(request.localSubtitlePort ? { localSubtitlePort: request.localSubtitlePort } : {}),
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
@@ -537,12 +548,38 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
               }
             },
             onReport: async (results) => {
+              const driveLabelById = new Map<string, string>();
+              for (const d of request.drives ?? []) {
+                driveLabelById.set(d.storageId, shortDriveLabel(d.label));
+              }
+              if (memoryDrive && !driveLabelById.has(memoryDrive)) {
+                const brand =
+                  request.storageProvider && isRegisteredStorageProvider(request.storageProvider)
+                    ? shortDriveLabel(getStorageBrand(request.storageProvider).label)
+                    : undefined;
+                if (brand) driveLabelById.set(memoryDrive, brand);
+              }
               for (const r of results) {
                 // The agent speaks in short aliases (s2-14); persistence needs the real
                 // candidate, its title and its link identity (for episode_sources and a
                 // future rejection of this same resource).
                 // Only a replaced result names what landed; a not_found never carries one.
                 const candidate = r.outcome === "replaced" && r.candidateId ? registry.get(r.candidateId) : undefined;
+                let driveId: string | undefined;
+                if (r.outcome === "replaced" && r.fileIds && r.fileIds.length > 0) {
+                  if (storage instanceof MultiDriveStorageV2) {
+                    for (const fid of r.fileIds) {
+                      const dId = storage.driveOfFile(fid);
+                      if (dId) {
+                        driveId = dId;
+                        break;
+                      }
+                    }
+                  } else if (memoryDrive) {
+                    driveId = memoryDrive;
+                  }
+                }
+                const driveLabel = driveId ? driveLabelById.get(driveId) : undefined;
                 // A not_found may be upgraded to replaced later in the run: the last report wins.
                 replaceResults.set(r.episode, {
                   episode: r.episode,
@@ -556,6 +593,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                       }
                     : {}),
                   ...(r.outcome === "replaced" && r.sizeBytes !== undefined ? { sizeBytes: r.sizeBytes } : {}),
+                  ...(driveId ? { driveId } : {}),
+                  ...(driveLabel ? { driveLabel } : {}),
                 });
               }
             },
@@ -593,38 +632,18 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   }
 
   // Pre-warm the assrt subtitle snapshot when all three gates pass: token
-  // configured, KNOWN non-CN origin, and the EXECUTOR can land external
-  // subtitle urls. UNKNOWN origin (undefined/empty originCountries — missing
-  // TMDB metadata) counts as NOT eligible: niche 国产短剧 are precisely the
-  // titles most likely to lack origin metadata, while mainstream foreign
-  // titles essentially always carry it — and a false positive here recurs on
-  // EVERY patrol tick, burning the shared assrt quota (20/min) and confusing
-  // the agent with subtitle tools on a natively-Chinese title. Requiring known
-  // non-CN loses almost nothing and matches the UI copy (仅对非国产内容生效).
-  // The third gate is a CAPABILITY probe (transferSubtitleUrl presence), not a
-  // brand string — a brand's executor that implements the method lights
-  // subtitles up automatically, and the gate can never disagree with what the
-  // executor can actually do (today 115 / 光鸭 / 123 implement it; 夸克 and
-  // 天翼 have no offline-download API).
-  // Soft-fail: a flaky assrt / empty search sets an empty snapshot, never
-  // blocks the video task. When the gates don't pass, the subtitle tools are
-  // simply not registered (the agent never knows subtitles were an option).
-  // The probe deliberately targets the SINGLE-FILE method even though
-  // RealStorageV2 prefers a brand's batch transferSubtitleUrls: every brand
-  // that lands subtitles implements the single one (115's is a thin delegate
-  // to its batch), so a brand adding only the batch must add the delegate
-  // too — see the 加品牌 touch-point list.
+  // configured, KNOWN non-CN origin, and a localSubtitlePort is wired.
+  // Works identically across ALL 6 drives (115 / 夸克 / UC / 光鸭 / 123 / 天翼)
+  // because subtitles download straight into the server's local persistent volume
+  // with zero cloud drive API calls or offline quota consumption.
   const origins = request.originCountries ?? [];
-  const anySubtitleExecutor =
-    typeof request.executor.transferSubtitleUrl === "function" ||
-    Boolean(request.drives?.some((d) => typeof d.storage.transferSubtitleUrl === "function"));
   const subtitleActive =
     !request.stagingRecovery &&
     request.assrtToken !== undefined &&
     request.assrtToken.trim() !== "" &&
     origins.length > 0 &&
     origins.every((c) => c !== "CN") &&
-    anySubtitleExecutor;
+    Boolean(request.localSubtitlePort);
   let subtitleCandidateCount: number | undefined;
   if (subtitleActive) {
     const subtitleProvider: AssrtProviderPort =
@@ -639,6 +658,15 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     }
   }
 
+  const sanitizedSelectionPref = cleanSelectionPreferenceForPrompt(request.selectionPreference);
+  if (!request.stagingRecovery && sanitizedSelectionPref !== "") {
+    sandbox.recordExternalAuditEvent({
+      type: "selection_preference_applied",
+      message: `Selection preference in effect for this run (${sanitizedSelectionPref.length} chars)`,
+      data: { preference: sanitizedSelectionPref },
+    });
+  }
+
   const common = {
     sandbox,
     model: request.model,
@@ -646,7 +674,15 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.preferredLanguage === undefined ? {} : { preferredLanguage: request.preferredLanguage }),
     ...(request.originCountries === undefined ? {} : { originCountries: request.originCountries }),
     ...(request.searchHints === undefined ? {} : { searchHints: request.searchHints }),
-    ...(request.qualityGuidance === undefined ? {} : { qualityGuidance: request.qualityGuidance }),
+    // A user-authored preference supersedes the built-in quality guidance: sending both
+    // would give the model two competing ranking rules. Enforced HERE (the single choke
+    // point) so no caller can reintroduce the conflict. Staging recovery reads/sorts only.
+    ...(sanitizedSelectionPref !== "" || request.qualityGuidance === undefined
+      ? {}
+      : { qualityGuidance: request.qualityGuidance }),
+    ...(sanitizedSelectionPref === "" || request.stagingRecovery
+      ? {}
+      : { selectionPreference: sanitizedSelectionPref }),
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.drives && request.drives.length > 0 ? { drives: request.drives } : {}),
     ...(request.memory?.drive ? { primaryStorageId: request.memory.drive } : {}),
@@ -737,6 +773,34 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   // Post-run reflection: best-effort, never changes the outcome.
   // A staging recovery is not an acquisition the next run should learn from.
   if (memoryBinding && !request.stagingRecovery) {
+    let effectiveReflectionDrive = memoryDrive;
+    let effectiveReflectionBrand = request.storageProvider;
+    if (storage instanceof MultiDriveStorageV2) {
+      const keptStorageIds = new Set<string>();
+      for (const attempt of transferAttempts) {
+        const hasKeptFiles =
+          attempt.fate !== undefined
+            ? attempt.fate.kept > 0
+            : attempt.status === "succeeded" && attempt.materializedFileIds.length > 0;
+        if (hasKeptFiles) {
+          for (const fid of attempt.materializedFileIds) {
+            const dId = storage.driveOfFile(fid);
+            if (dId) keptStorageIds.add(dId);
+          }
+        }
+      }
+      if (keptStorageIds.size === 1) {
+        const landedId = [...keptStorageIds][0]!;
+        effectiveReflectionDrive = landedId;
+        const matchedDrive = request.drives?.find((d) => d.storageId === landedId);
+        if (matchedDrive) {
+          effectiveReflectionBrand = matchedDrive.provider;
+        } else if (landedId !== memoryDrive) {
+          effectiveReflectionBrand = undefined;
+        }
+        sandbox.setMemoryDrive(landedId, effectiveReflectionBrand);
+      }
+    }
     // Built from outside data (candidate titles, provider messages) — inside the
     // best-effort boundary: a digest that cannot be built falls back to the coverage
     // line; it never turns a finished acquisition into a failed run.
@@ -744,8 +808,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     try {
       digest = buildReflectionDigest({
         searches: sandbox.searchHistory(),
-        ...(memoryDrive ? { drive: memoryDrive } : {}),
-        ...(request.storageProvider ? { driveBrand: request.storageProvider } : {}),
+        ...(effectiveReflectionDrive ? { drive: effectiveReflectionDrive } : {}),
+        ...(effectiveReflectionBrand ? { driveBrand: effectiveReflectionBrand } : {}),
         // Attempts store the provider's real candidate id; the sandbox tracked each
         // file under the alias the agent passed. The file ids are the same on both.
         attempts: transferAttempts.map((attempt) =>

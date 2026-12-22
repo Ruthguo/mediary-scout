@@ -2,7 +2,10 @@ import pg from "pg";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
+  assertValidTmdbEnrichmentRecord,
   buildCrossDriveEpisodeOwnership,
+  compareEpisodeCodes,
+  decodeTmdbEnrichmentRow,
   episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
@@ -13,10 +16,20 @@ import {
   type CrossDriveEpisodeOwnership,
   type DriveSpaceCacheEntry,
   type EpisodeCopy,
+  type EpisodeCopyFileStatus,
   type EpisodeState,
+  type LocalSubtitle,
+  type LocalSubtitleCodec,
+  type LocalSubtitleExt,
+  type LocalSubtitleSource,
   type MediaTitle,
+  type MediaType,
   type NotificationEvent,
+  type PlaybackProgress,
   type ResourceSnapshot,
+  type TmdbEnrichmentKind,
+  type TmdbEnrichmentMeta,
+  type TmdbEnrichmentRecord,
   type TrackedSeason,
   type TransferAttempt,
   type WorkflowKind,
@@ -276,6 +289,7 @@ const SCHEMA = `
     value text NOT NULL,
     PRIMARY KEY (account_id, key)
   );
+  CREATE INDEX IF NOT EXISTS account_settings_key_value ON account_settings (key, value);
   CREATE TABLE IF NOT EXISTS drive_space_cache (
     storage_id text PRIMARY KEY,
     total_bytes bigint NOT NULL,
@@ -291,10 +305,63 @@ const SCHEMA = `
     quality text,
     run_id text NOT NULL,
     recorded_at text NOT NULL,
+    file_status text NOT NULL DEFAULT 'present',
+    verified_at text,
     PRIMARY KEY (tracked_season_id, episode_code, storage_id)
+  );
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS file_status text NOT NULL DEFAULT 'present';
+  ALTER TABLE episode_copies ADD COLUMN IF NOT EXISTS verified_at text;
+  CREATE TABLE IF NOT EXISTS playback_progress (
+    account_id text NOT NULL,
+    tmdb_id int NOT NULL,
+    media_type text NOT NULL,
+    season_number int NOT NULL,
+    episode_number int NOT NULL,
+    position_ticks bigint NOT NULL DEFAULT 0,
+    duration_ticks bigint NOT NULL DEFAULT 0,
+    played boolean NOT NULL DEFAULT false,
+    play_count int NOT NULL DEFAULT 0,
+    last_played_at text NOT NULL,
+    PRIMARY KEY (account_id, tmdb_id, media_type, season_number, episode_number)
+  );
+  CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
+  CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS local_subtitles (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    tmdb_id int NOT NULL,
+    media_type text NOT NULL,
+    season_number int NOT NULL,
+    episode_code text NOT NULL,
+    file_name text NOT NULL,
+    storage_key text NOT NULL,
+    ext text NOT NULL,
+    codec text NOT NULL,
+    language text NOT NULL,
+    title text NOT NULL,
+    is_forced boolean NOT NULL DEFAULT false,
+    is_hearing_impaired boolean NOT NULL DEFAULT false,
+    size_bytes bigint NOT NULL DEFAULT 0,
+    sha256 text NOT NULL,
+    source text NOT NULL,
+    source_ref text,
+    created_at text NOT NULL,
+    UNIQUE (account_id, tmdb_id, media_type, season_number, episode_code, sha256)
+  );
+  CREATE INDEX IF NOT EXISTS local_subtitles_account_item
+    ON local_subtitles (account_id, media_type, tmdb_id, season_number, episode_code);
+  CREATE TABLE IF NOT EXISTS tmdb_enrichment_cache (
+    tmdb_kind text NOT NULL,
+    tmdb_id int NOT NULL,
+    season_number int NOT NULL,
+    payload jsonb NOT NULL,
+    fetched_at text NOT NULL,
+    PRIMARY KEY (tmdb_kind, tmdb_id, season_number)
   );
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS account_id text NOT NULL DEFAULT 'acct_default';
+  CREATE INDEX IF NOT EXISTS workflow_runs_season_account ON workflow_runs (tracked_season_id, account_id);
+  CREATE INDEX IF NOT EXISTS notifications_workflow_run ON notifications (workflow_run_id);
   ALTER TABLE tracked_seasons ADD COLUMN IF NOT EXISTS connected_storage_id text;
   ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS connected_storage_id text;
   ALTER TABLE connected_storages ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
@@ -1308,6 +1375,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
   }
 
+  async hasSeasonCompletionNotification(trackedSeasonId: string, accountId: string): Promise<boolean> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ found: boolean }>(
+      "SELECT EXISTS(" +
+        "SELECT 1 FROM notifications n JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+        "WHERE wr.tracked_season_id = $1 AND wr.account_id = $2 " +
+        "AND n.payload->>'kind' = 'tracking_completed'" +
+        ") AS found",
+      [trackedSeasonId, accountId],
+    );
+    return result.rows[0]?.found === true;
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -1383,6 +1463,29 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async setSettingIfAbsent(key: string, value: string): Promise<string> {
+    await this.ensureSchema();
+    return this.withTransaction(async (client) => {
+      await client.query(
+        "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+        [key, value],
+      );
+      const row = await client.query<{ value: string }>(
+        "SELECT value FROM app_settings WHERE key = $1 FOR UPDATE",
+        [key],
+      );
+      const existing = row.rows[0]?.value;
+      if (existing && existing.trim().length > 0) {
+        return existing;
+      }
+      await client.query(
+        "INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        [key, value],
+      );
+      return value;
+    });
+  }
+
   async deleteSetting(key: string): Promise<void> {
     await this.ensureSchema();
     await this.pool.query("DELETE FROM app_settings WHERE key = $1", [key]);
@@ -1404,6 +1507,83 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
       [accountId, key, value],
     );
+  }
+
+  async compareAndSetAccountSetting(
+    accountId: string,
+    key: string,
+    expectedValue: string | null,
+    nextValue: string,
+  ): Promise<boolean> {
+    if (expectedValue === nextValue) {
+      return false;
+    }
+    await this.ensureSchema();
+    if (expectedValue === null) {
+      const res = await this.pool.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+          "ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, key, nextValue],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    }
+    const res = await this.pool.query(
+      "UPDATE account_settings SET value = $1 WHERE account_id = $2 AND key = $3 AND value = $4 AND value IS DISTINCT FROM $1",
+      [nextValue, accountId, key, expectedValue],
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+
+  async setAccountSettingIfAbsent(accountId: string, key: string, value: string): Promise<string> {
+    await this.ensureSchema();
+    return this.withTransaction(async (client) => {
+      await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) ON CONFLICT (account_id, key) DO NOTHING",
+        [accountId, key, value],
+      );
+      const row = await client.query<{ value: string }>(
+        "SELECT value FROM account_settings WHERE account_id = $1 AND key = $2 FOR UPDATE",
+        [accountId, key],
+      );
+      const existing = row.rows[0]?.value;
+      if (existing && existing.trim().length > 0) {
+        return existing;
+      }
+      await client.query(
+        "INSERT INTO account_settings (account_id, key, value) VALUES ($1, $2, $3) " +
+          "ON CONFLICT (account_id, key) DO UPDATE SET value = EXCLUDED.value",
+        [accountId, key, value],
+      );
+      return value;
+    });
+  }
+
+  async findAccountBySetting(key: string, value: string): Promise<Account | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{
+      id: string;
+      username: string;
+      password_hash: string;
+      group_id: string | null;
+      is_owner: boolean;
+      created_at: string;
+    }>(
+      "SELECT a.id, a.username, a.password_hash, a.group_id, a.is_owner, a.created_at " +
+        "FROM accounts a JOIN account_settings s ON s.account_id = a.id " +
+        "WHERE s.key = $1 AND s.value = $2 LIMIT 2",
+      [key, value],
+    );
+    // Fail closed if duplicate setting values match multiple accounts.
+    if (result.rows.length !== 1) return null;
+    const row = result.rows[0]!;
+    return {
+      id: String(row.id),
+      username: String(row.username),
+      passwordHash: String(row.password_hash),
+      groupId: row.group_id ?? null,
+      isOwner: Boolean(row.is_owner),
+      createdAt: String(row.created_at),
+    };
   }
 
   async backfillConnectedStorageId(): Promise<number> {
@@ -1695,11 +1875,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.ensureSchema();
     await this.withTransaction(async (client) => {
       for (const copy of copies) {
+        const explicitStatus = copy.fileStatus ?? null;
+        const explicitVerifiedAt = copy.verifiedAt ?? null;
         await client.query(
-          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at) " +
-            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8) " +
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
             "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
-            "file_ids = EXCLUDED.file_ids, size_bytes = EXCLUDED.size_bytes, quality = EXCLUDED.quality, run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at",
+            // Unknown facts (no file ids, no size, no quality) never erase known ones.
+            "file_ids = CASE WHEN jsonb_array_length(EXCLUDED.file_ids) > 0 THEN EXCLUDED.file_ids ELSE episode_copies.file_ids END, " +
+            "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
+            "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            "run_id = EXCLUDED.run_id, recorded_at = EXCLUDED.recorded_at, " +
+            // Preserve existing missing_on_drive tombstone when an inventory refresh omits fileStatus
+            // for the same physical fileIds; reset only when explicit or when genuinely new fileIds land.
+            "file_status = CASE " +
+            "  WHEN $9::text IS NOT NULL THEN $9::text " +
+            "  WHEN jsonb_array_length(EXCLUDED.file_ids) = 0 OR episode_copies.file_ids = EXCLUDED.file_ids THEN episode_copies.file_status " +
+            "  ELSE 'present' END, " +
+            "verified_at = CASE " +
+            "  WHEN $10::text IS NOT NULL THEN $10::text " +
+            "  WHEN $9::text IS NOT NULL THEN NULL " +
+            "  WHEN jsonb_array_length(EXCLUDED.file_ids) = 0 OR episode_copies.file_ids = EXCLUDED.file_ids THEN episode_copies.verified_at " +
+            "  ELSE NULL END",
           [
             copy.trackedSeasonId,
             copy.episodeCode,
@@ -1709,38 +1906,426 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
             copy.quality,
             copy.runId,
             copy.recordedAt,
+            explicitStatus,
+            explicitVerifiedAt,
           ],
         );
       }
     });
   }
 
+  async insertEpisodeCopiesIfAbsent(copies: readonly EpisodeCopy[]): Promise<number> {
+    if (copies.length === 0) return 0;
+    await this.ensureSchema();
+    let inserted = 0;
+    await this.withTransaction(async (client) => {
+      for (const copy of copies) {
+        const res = await client.query(
+          "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+            "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+          [
+            copy.trackedSeasonId,
+            copy.episodeCode,
+            copy.storageId,
+            JSON.stringify(copy.fileIds),
+            copy.sizeBytes !== null && Number.isFinite(copy.sizeBytes) ? Math.trunc(copy.sizeBytes) : null,
+            copy.quality,
+            copy.runId,
+            copy.recordedAt,
+            copy.fileStatus ?? null,
+            copy.verifiedAt ?? null,
+          ],
+        );
+        inserted += Number(res.rowCount ?? 0);
+      }
+    });
+    return inserted;
+  }
+
+  async markEpisodeCopyFileMissing(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileId: string;
+    verifiedAt: string;
+  }): Promise<void> {
+    await this.ensureSchema();
+    await this.withTransaction(async (client) => {
+      const existing = await client.query<{ file_ids: unknown }>(
+        "SELECT file_ids FROM episode_copies WHERE tracked_season_id = $1 AND episode_code = $2 AND storage_id = $3 FOR UPDATE",
+        [input.trackedSeasonId, input.episodeCode, input.storageId],
+      );
+      const row = existing.rows[0];
+      if (row) {
+        const fileIds = Array.isArray(row.file_ids) ? row.file_ids.map(String) : [];
+        if (fileIds.length > 0 && !fileIds.includes(input.fileId)) {
+          // Ignore stale/mismatched 404 after the copy was refreshed with a different fileId.
+          return;
+        }
+        if (fileIds.length > 1) {
+          const remaining = fileIds.filter((id) => id !== input.fileId);
+          if (remaining.length > 0) {
+            await client.query(
+              "UPDATE episode_copies SET file_ids = $1::jsonb, verified_at = $2 WHERE tracked_season_id = $3 AND episode_code = $4 AND storage_id = $5",
+              [JSON.stringify(remaining), input.verifiedAt, input.trackedSeasonId, input.episodeCode, input.storageId],
+            );
+            return;
+          }
+        }
+      }
+      await client.query(
+        "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+          "VALUES ($1, $2, $3, '[]'::jsonb, NULL, NULL, '', $4, 'missing_on_drive', $5) " +
+          "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+          "file_status = 'missing_on_drive', verified_at = EXCLUDED.verified_at",
+        [input.trackedSeasonId, input.episodeCode, input.storageId, input.verifiedAt, input.verifiedAt],
+      );
+    });
+  }
+
+  async setEpisodeCopyFileStatus(input: {
+    trackedSeasonId: string;
+    episodeCode: string;
+    storageId: string;
+    fileStatus: EpisodeCopyFileStatus;
+    verifiedAt: string;
+  }): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
+        "VALUES ($1, $2, $3, '[]'::jsonb, NULL, NULL, '', $4, $5, $6) " +
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+        "file_status = EXCLUDED.file_status, verified_at = EXCLUDED.verified_at",
+      [
+        input.trackedSeasonId,
+        input.episodeCode,
+        input.storageId,
+        input.verifiedAt,
+        input.fileStatus,
+        input.verifiedAt,
+      ],
+    );
+  }
+
   async listEpisodeCopies(trackedSeasonId: string): Promise<EpisodeCopy[]> {
     await this.ensureSchema();
-    const result = await this.pool.query<{
-      tracked_season_id: string;
-      episode_code: string;
-      storage_id: string;
-      file_ids: unknown;
-      size_bytes: string | number | null;
-      quality: string | null;
-      run_id: string;
-      recorded_at: string;
-    }>(
-      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at " +
+    const result = await this.pool.query<PgEpisodeCopyRow>(
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
         "FROM episode_copies WHERE tracked_season_id = $1 ORDER BY episode_code, storage_id",
       [trackedSeasonId],
     );
-    return result.rows.map((row) => ({
-      trackedSeasonId: String(row.tracked_season_id),
-      episodeCode: String(row.episode_code),
-      storageId: String(row.storage_id),
-      fileIds: Array.isArray(row.file_ids) ? row.file_ids.map(String) : [],
-      sizeBytes: row.size_bytes === null || row.size_bytes === undefined ? null : Number(row.size_bytes),
-      quality: row.quality ?? null,
-      runId: String(row.run_id),
-      recordedAt: String(row.recorded_at),
-    }));
+    return result.rows.map((row) => mapPgEpisodeCopyRow(row));
+  }
+
+  async listEpisodeCopiesForSeasons(trackedSeasonIds: readonly string[]): Promise<EpisodeCopy[]> {
+    if (trackedSeasonIds.length === 0) return [];
+    await this.ensureSchema();
+    const result = await this.pool.query<PgEpisodeCopyRow>(
+      "SELECT tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at " +
+        "FROM episode_copies WHERE tracked_season_id = ANY($1::text[]) ORDER BY tracked_season_id, episode_code, storage_id",
+      [[...trackedSeasonIds]],
+    );
+    return result.rows.map((row) => mapPgEpisodeCopyRow(row));
+  }
+
+  async upsertPlaybackProgress(entry: PlaybackProgress): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query(
+      "INSERT INTO playback_progress (account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) " +
+        "ON CONFLICT (account_id, tmdb_id, media_type, season_number, episode_number) DO UPDATE SET " +
+        "position_ticks = EXCLUDED.position_ticks, duration_ticks = EXCLUDED.duration_ticks, " +
+        "played = EXCLUDED.played, play_count = EXCLUDED.play_count, last_played_at = EXCLUDED.last_played_at",
+      [
+        entry.accountId,
+        Math.trunc(entry.tmdbId),
+        entry.mediaType,
+        Math.trunc(entry.seasonNumber),
+        Math.trunc(entry.episodeNumber),
+        Math.max(0, Math.trunc(entry.positionTicks)),
+        Math.max(0, Math.trunc(entry.durationTicks)),
+        Boolean(entry.played),
+        Math.max(0, Math.trunc(entry.playCount)),
+        entry.lastPlayedAt,
+      ],
+    );
+  }
+
+  async getPlaybackProgress(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber: number;
+    episodeNumber: number;
+  }): Promise<PlaybackProgress | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgPlaybackProgressRow>(
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+        "FROM playback_progress WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_number = $5",
+      [
+        input.accountId,
+        Math.trunc(input.tmdbId),
+        input.mediaType,
+        Math.trunc(input.seasonNumber),
+        Math.trunc(input.episodeNumber),
+      ],
+    );
+    const row = result.rows[0];
+    return row ? mapPgPlaybackProgressRow(row) : null;
+  }
+
+  async listPlaybackProgress(
+    accountId: string,
+    filter?: { tmdbId?: number; mediaType?: MediaType },
+  ): Promise<PlaybackProgress[]> {
+    await this.ensureSchema();
+    const clauses = ["account_id = $1"];
+    const params: Array<string | number> = [accountId];
+    if (filter?.mediaType !== undefined) {
+      params.push(filter.mediaType);
+      clauses.push(`media_type = $${params.length}`);
+    }
+    if (filter?.tmdbId !== undefined) {
+      params.push(Math.trunc(filter.tmdbId));
+      clauses.push(`tmdb_id = $${params.length}`);
+    }
+    const result = await this.pool.query<PgPlaybackProgressRow>(
+      "SELECT account_id, tmdb_id, media_type, season_number, episode_number, position_ticks, duration_ticks, played, play_count, last_played_at " +
+        `FROM playback_progress WHERE ${clauses.join(" AND ")} ORDER BY last_played_at DESC`,
+      params,
+    );
+    return result.rows.map((row) => mapPgPlaybackProgressRow(row));
+  }
+
+  async upsertLocalSubtitle(
+    entry: LocalSubtitle,
+    options?: { maxPerEpisode?: number },
+  ): Promise<{ subtitle: LocalSubtitle; deduplicated: boolean }> {
+    await this.ensureSchema();
+    const tmdbId = Math.trunc(entry.tmdbId);
+    const seasonNumber = Math.trunc(entry.seasonNumber);
+    const sizeBytes = Math.max(0, Math.trunc(entry.sizeBytes));
+    const cols =
+      "id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at";
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `local_subtitles:${entry.accountId}:${entry.mediaType}:${tmdbId}:${seasonNumber}:${entry.episodeCode}`,
+      ]);
+      const existing = await client.query<PgLocalSubtitleRow>(
+        `SELECT ${cols} FROM local_subtitles ` +
+          "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5 AND sha256 = $6",
+        [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode, entry.sha256],
+      );
+      if (existing.rows[0]) {
+        await client.query("COMMIT");
+        return { subtitle: mapPgLocalSubtitleRow(existing.rows[0]), deduplicated: true };
+      }
+      if (options?.maxPerEpisode !== undefined) {
+        const countRes = await client.query<{ cnt: string }>(
+          "SELECT COUNT(*)::text AS cnt FROM local_subtitles " +
+            "WHERE account_id = $1 AND tmdb_id = $2 AND media_type = $3 AND season_number = $4 AND episode_code = $5",
+          [entry.accountId, tmdbId, entry.mediaType, seasonNumber, entry.episodeCode],
+        );
+        if (Number(countRes.rows[0]?.cnt ?? 0) >= options.maxPerEpisode) {
+          await client.query("ROLLBACK");
+          throw new Error(
+            `LOCAL_SUBTITLE_LIMIT_REACHED: ${entry.episodeCode} already has ${options.maxPerEpisode} local subtitles`,
+          );
+        }
+      }
+      const inserted = await client.query<PgLocalSubtitleRow>(
+        `INSERT INTO local_subtitles (${cols}) ` +
+          "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) " +
+          `RETURNING ${cols}`,
+        [
+          entry.id,
+          entry.accountId,
+          tmdbId,
+          entry.mediaType,
+          seasonNumber,
+          entry.episodeCode,
+          entry.fileName,
+          entry.storageKey,
+          entry.ext,
+          entry.codec,
+          entry.language,
+          entry.title,
+          Boolean(entry.isForced),
+          Boolean(entry.isHearingImpaired),
+          sizeBytes,
+          entry.sha256,
+          entry.source,
+          entry.sourceRef ?? null,
+          entry.createdAt,
+        ],
+      );
+      await client.query("COMMIT");
+      return { subtitle: mapPgLocalSubtitleRow(inserted.rows[0]!), deduplicated: false };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listLocalSubtitles(input: {
+    accountId: string;
+    tmdbId: number;
+    mediaType: MediaType;
+    seasonNumber?: number;
+    episodeCode?: string;
+  }): Promise<LocalSubtitle[]> {
+    await this.ensureSchema();
+    const clauses = ["account_id = $1", "media_type = $2", "tmdb_id = $3"];
+    const params: Array<string | number> = [input.accountId, input.mediaType, Math.trunc(input.tmdbId)];
+    if (input.seasonNumber !== undefined) {
+      params.push(Math.trunc(input.seasonNumber));
+      clauses.push(`season_number = $${params.length}`);
+    }
+    if (input.episodeCode !== undefined) {
+      params.push(input.episodeCode);
+      clauses.push(`episode_code = $${params.length}`);
+    }
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+        `FROM local_subtitles WHERE ${clauses.join(" AND ")}`,
+      params,
+    );
+    return result.rows
+      .map((row) => mapPgLocalSubtitleRow(row))
+      .sort(
+        (a, b) =>
+          a.seasonNumber - b.seasonNumber ||
+          compareEpisodeCodes(a.episodeCode, b.episodeCode) ||
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.id.localeCompare(b.id),
+      );
+  }
+
+  async getLocalSubtitleById(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "SELECT id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at " +
+        "FROM local_subtitles WHERE account_id = $1 AND id = $2",
+      [input.accountId, input.id],
+    );
+    return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
+  }
+
+  async deleteLocalSubtitle(input: { accountId: string; id: string }): Promise<LocalSubtitle | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgLocalSubtitleRow>(
+      "DELETE FROM local_subtitles WHERE account_id = $1 AND id = $2 " +
+        "RETURNING id, account_id, tmdb_id, media_type, season_number, episode_code, file_name, storage_key, ext, codec, language, title, is_forced, is_hearing_impaired, size_bytes, sha256, source, source_ref, created_at",
+      [input.accountId, input.id],
+    );
+    return result.rows[0] ? mapPgLocalSubtitleRow(result.rows[0]) : null;
+  }
+
+  async getTmdbEnrichment(input: {
+    tmdbKind: TmdbEnrichmentKind;
+    tmdbId: number;
+    seasonNumber: number;
+  }): Promise<TmdbEnrichmentRecord | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgTmdbEnrichmentRow>(
+      "SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at " +
+        "FROM tmdb_enrichment_cache WHERE tmdb_kind = $1 AND tmdb_id = $2 AND season_number = $3",
+      [input.tmdbKind, Math.trunc(input.tmdbId), Math.trunc(input.seasonNumber)],
+    );
+    return result.rows[0] ? mapPgTmdbEnrichmentRow(result.rows[0]) : null;
+  }
+
+  async listTmdbEnrichments(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentRecord[]> {
+    if (keys.length === 0) return [];
+    await this.ensureSchema();
+    const movieIds = [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))];
+    const tvIds = [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (movieIds.length > 0) {
+      params.push(movieIds);
+      clauses.push(`(tmdb_kind = 'movie' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (tvIds.length > 0) {
+      params.push(tvIds);
+      clauses.push(`(tmdb_kind = 'tv' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (clauses.length === 0) return [];
+    const result = await this.pool.query<PgTmdbEnrichmentRow>(
+      `SELECT tmdb_kind, tmdb_id, season_number, payload, fetched_at FROM tmdb_enrichment_cache WHERE ${clauses.join(" OR ")}`,
+      params,
+    );
+    return result.rows.map(mapPgTmdbEnrichmentRow).filter((r): r is TmdbEnrichmentRecord => r !== null);
+  }
+
+  async listTmdbEnrichmentMeta(
+    keys: ReadonlyArray<{ tmdbKind: TmdbEnrichmentKind; tmdbId: number }>,
+  ): Promise<TmdbEnrichmentMeta[]> {
+    if (keys.length === 0) return [];
+    await this.ensureSchema();
+    const movieIds = [...new Set(keys.filter((k) => k.tmdbKind === "movie").map((k) => Math.trunc(k.tmdbId)))];
+    const tvIds = [...new Set(keys.filter((k) => k.tmdbKind === "tv").map((k) => Math.trunc(k.tmdbId)))];
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (movieIds.length > 0) {
+      params.push(movieIds);
+      clauses.push(`(tmdb_kind = 'movie' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (tvIds.length > 0) {
+      params.push(tvIds);
+      clauses.push(`(tmdb_kind = 'tv' AND tmdb_id = ANY($${params.length}::int[]))`);
+    }
+    if (clauses.length === 0) return [];
+    const result = await this.pool.query<{
+      tmdb_kind: string;
+      tmdb_id: number | string;
+      season_number: number | string;
+      status: string | null;
+      fetched_at: string;
+    }>(
+      `SELECT tmdb_kind, tmdb_id, season_number, CASE WHEN jsonb_typeof(payload->'status') = 'string' THEN payload->>'status' ELSE NULL END AS status, fetched_at ` +
+        `FROM tmdb_enrichment_cache WHERE (${clauses.join(" OR ")}) AND (` +
+        `(season_number = 0 AND jsonb_typeof(payload->'genres') = 'array' AND jsonb_typeof(payload->'studios') = 'array' AND jsonb_typeof(payload->'people') = 'array' AND (payload->'status' IS NULL OR jsonb_typeof(payload->'status') = 'string')) ` +
+        `OR (season_number > 0 AND tmdb_kind = 'tv' AND jsonb_typeof(payload->'episodes') = 'array' AND jsonb_typeof(payload->'seasonNumber') = 'number' AND payload->'seasonNumber' = to_jsonb(season_number))` +
+        `)`,
+      params,
+    );
+    const out: TmdbEnrichmentMeta[] = [];
+    for (const row of result.rows) {
+      if (row.tmdb_kind !== "movie" && row.tmdb_kind !== "tv") continue;
+      const tmdbId = Number(row.tmdb_id);
+      const seasonNumber = Number(row.season_number);
+      if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !Number.isInteger(seasonNumber) || seasonNumber < 0) continue;
+      out.push({
+        tmdbKind: row.tmdb_kind,
+        tmdbId,
+        seasonNumber,
+        ...(row.status ? { status: String(row.status) } : {}),
+        fetchedAt: String(row.fetched_at),
+      });
+    }
+    return out;
+  }
+
+  async upsertTmdbEnrichment(record: TmdbEnrichmentRecord): Promise<void> {
+    assertValidTmdbEnrichmentRecord(record);
+    await this.ensureSchema();
+    const seasonNumber = Math.trunc(record.seasonNumber);
+    const payload = seasonNumber === 0 ? record.titleData : record.seasonData;
+    await this.pool.query(
+      "INSERT INTO tmdb_enrichment_cache (tmdb_kind, tmdb_id, season_number, payload, fetched_at) " +
+        "VALUES ($1, $2, $3, $4::jsonb, $5) " +
+        "ON CONFLICT (tmdb_kind, tmdb_id, season_number) DO UPDATE SET " +
+        "payload = EXCLUDED.payload, fetched_at = EXCLUDED.fetched_at",
+      [record.tmdbKind, Math.trunc(record.tmdbId), seasonNumber, json(payload), record.fetchedAt],
+    );
   }
 
   async obtainedEpisodesForSeason(
@@ -2534,6 +3119,113 @@ function json(value: unknown): string {
   return JSON.stringify(value);
 }
 
+interface PgEpisodeCopyRow {
+  tracked_season_id: string;
+  episode_code: string;
+  storage_id: string;
+  file_ids: unknown;
+  size_bytes: string | number | null;
+  quality: string | null;
+  run_id: string;
+  recorded_at: string;
+  file_status: string | null;
+  verified_at: string | null;
+}
+
+function mapPgEpisodeCopyRow(row: PgEpisodeCopyRow): EpisodeCopy {
+  const out: EpisodeCopy = {
+    trackedSeasonId: String(row.tracked_season_id),
+    episodeCode: String(row.episode_code),
+    storageId: String(row.storage_id),
+    fileIds: Array.isArray(row.file_ids) ? row.file_ids.map(String) : [],
+    sizeBytes: row.size_bytes === null || row.size_bytes === undefined ? null : Number(row.size_bytes),
+    quality: row.quality ?? null,
+    runId: String(row.run_id),
+    recordedAt: String(row.recorded_at),
+  };
+  if (row.file_status === "missing_on_drive") {
+    out.fileStatus = "missing_on_drive";
+  }
+  if (row.verified_at) {
+    out.verifiedAt = String(row.verified_at);
+  }
+  return out;
+}
+
+interface PgPlaybackProgressRow {
+  account_id: string;
+  tmdb_id: number | string;
+  media_type: string;
+  season_number: number | string;
+  episode_number: number | string;
+  position_ticks: number | string;
+  duration_ticks: number | string;
+  played: boolean;
+  play_count: number | string;
+  last_played_at: string;
+}
+
+function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress {
+  return {
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeNumber: Number(row.episode_number),
+    positionTicks: Number(row.position_ticks),
+    durationTicks: Number(row.duration_ticks),
+    played: Boolean(row.played),
+    playCount: Number(row.play_count),
+    lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface PgLocalSubtitleRow {
+  id: string;
+  account_id: string;
+  tmdb_id: number | string;
+  media_type: string;
+  season_number: number | string;
+  episode_code: string;
+  file_name: string;
+  storage_key: string;
+  ext: string;
+  codec: string;
+  language: string;
+  title: string;
+  is_forced: boolean;
+  is_hearing_impaired: boolean;
+  size_bytes: number | string;
+  sha256: string;
+  source: string;
+  source_ref: string | null;
+  created_at: string;
+}
+
+function mapPgLocalSubtitleRow(row: PgLocalSubtitleRow): LocalSubtitle {
+  return {
+    id: String(row.id),
+    accountId: String(row.account_id),
+    tmdbId: Number(row.tmdb_id),
+    mediaType: row.media_type as MediaType,
+    seasonNumber: Number(row.season_number),
+    episodeCode: String(row.episode_code),
+    fileName: String(row.file_name),
+    storageKey: String(row.storage_key),
+    ext: row.ext as LocalSubtitleExt,
+    codec: row.codec as LocalSubtitleCodec,
+    language: String(row.language),
+    title: String(row.title),
+    isForced: Boolean(row.is_forced),
+    isHearingImpaired: Boolean(row.is_hearing_impaired),
+    sizeBytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    source: row.source as LocalSubtitleSource,
+    ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+    createdAt: String(row.created_at),
+  };
+}
+
 function accountFromRow(row: Record<string, unknown>): Account {
   return {
     id: String(row.id),
@@ -2614,4 +3306,22 @@ async function workOfRunWith(db: Pick<PoolClient, "query">, runId: string): Prom
   if (!row) return null;
   const storage = row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id;
   return { accountId: row.account_id ?? DEFAULT_ACCOUNT_ID, drive: userMessageDrive(storage), titleKey: row.media_title_id };
+}
+
+interface PgTmdbEnrichmentRow {
+  tmdb_kind: string;
+  tmdb_id: number | string;
+  season_number: number | string;
+  payload: unknown;
+  fetched_at: string;
+}
+
+function mapPgTmdbEnrichmentRow(row: PgTmdbEnrichmentRow): TmdbEnrichmentRecord | null {
+  return decodeTmdbEnrichmentRow({
+    tmdbKind: row.tmdb_kind,
+    tmdbId: row.tmdb_id,
+    seasonNumber: row.season_number,
+    payload: row.payload,
+    fetchedAt: row.fetched_at,
+  });
 }
