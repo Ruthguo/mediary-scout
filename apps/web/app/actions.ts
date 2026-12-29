@@ -651,6 +651,12 @@ export async function saveLlmConfigAction(input: {
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    // AI 模型配置由站主统一管理：多用户下非站主不得写（读时继承站主配置，
+    // 见 getAccountScopedSettings）。单用户=隐式站主，匿名哨兵一律拒绝。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const { normalizeLlmBaseUrl, sanitizeLlmApiKey } = await import("@media-track/workflow");
     const {
       getWorkflowRepository,
@@ -701,6 +707,12 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
   // 读到（import/账号解析就失败，第一写从未发生）→ 没有可回滚的状态，别乱写库。
   let previousBaseUrl: string | null | undefined;
   try {
+    // AI 模型配置由站主统一管理：多用户下非站主不得写（读时继承站主配置，
+    // 见 getAccountScopedSettings）。单用户=隐式站主，匿名哨兵一律拒绝。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const { FREE_LLM_PRESET, normalizeLlmBaseUrl } = await import("@media-track/workflow");
     const { getWorkflowRepository, getCurrentAccountId, LLM_BASE_URL_SETTING_KEY, LLM_MODEL_ID_SETTING_KEY } =
       await import("../lib/workflow-runtime");
@@ -743,6 +755,11 @@ export async function restoreFreeLlmAction(): Promise<PushSettingsActionResult> 
 export async function testLlmConnectionAction(): Promise<{ ok: boolean; message: string }> {
   try {
     assertNotDemo();
+    // 测试连接会用站主的 key 真发一次请求：与保存同一门禁，非站主不得触发。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { ok: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const { getCurrentAccountId, getAccountScopedSettings, resolveAgentModelConfig } = await import(
       "../lib/workflow-runtime"
     );
@@ -950,6 +967,12 @@ export async function saveJevConfigAction(input: {
 }): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    // AI 模型配置由站主统一管理：多用户下非站主不得写（读时继承站主配置，
+    // 见 getAccountScopedSettings）。单用户=隐式站主，匿名哨兵一律拒绝。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const {
       getWorkflowRepository,
       getCurrentAccountId,
@@ -1023,6 +1046,12 @@ export async function saveJevConfigAction(input: {
 export async function clearJevConfigAction(): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    // AI 模型配置由站主统一管理：多用户下非站主不得写（读时继承站主配置，
+    // 见 getAccountScopedSettings）。单用户=隐式站主，匿名哨兵一律拒绝。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const {
       getWorkflowRepository,
       getCurrentAccountId,
@@ -1051,6 +1080,12 @@ export async function clearJevConfigAction(): Promise<PushSettingsActionResult> 
 export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
+    // AI 模型配置由站主统一管理：多用户下非站主不得写（读时继承站主配置，
+    // 见 getAccountScopedSettings）。单用户=隐式站主，匿名哨兵一律拒绝。
+    const { resolveCurrentIsOwner } = await import("../lib/settings-attention-server");
+    if (!(await resolveCurrentIsOwner())) {
+      return { success: false, message: "只有站主可以修改 AI 模型配置（管理员统一管理）。" };
+    }
     const { getWorkflowRepository, getCurrentAccountId, JEV_PREFILTER_ENABLED_SETTING_KEY } = await import(
       "../lib/workflow-runtime"
     );

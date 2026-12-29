@@ -344,6 +344,9 @@ async function QualityPreferenceSection() {
 async function LlmConfigSection() {
   await connection();
   const accountId = await getCurrentAccountId();
+  // AI 模型配置由站主统一管理（多用户）：非站主只读看生效值，写入口全部隐藏
+  // （服务端 action 另有同一门禁）。单用户=隐式站主，界面与改造前一致。
+  const canManageAi = await resolveCurrentIsOwner();
   const repository = getAccountScopedSettings(accountId);
   const baseURL = (await repository.getSetting(LLM_BASE_URL_SETTING_KEY)) ?? "";
   const modelId = (await repository.getSetting(LLM_MODEL_ID_SETTING_KEY)) ?? "";
@@ -396,7 +399,14 @@ async function LlmConfigSection() {
             <Bot size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
             AI 模型
           </h2>
-          <p className="panel-note">获取 agent 用的大模型，以及给它当「一秒判断」助手的 Jev</p>
+          <p className="panel-note">
+            获取 agent 用的大模型，以及给它当「一秒判断」助手的 Jev
+            {isMultiUserEnabled()
+              ? canManageAi
+                ? "。你是站主：这里的修改对所有用户生效。"
+                : "。由管理员统一管理，你的获取任务直接使用下面的生效配置。"
+              : ""}
+          </p>
         </div>
       </div>
       <ServiceBlock
@@ -408,9 +418,11 @@ async function LlmConfigSection() {
           fromFreePreset,
         })}
         summary={
-          fromFreePreset
-            ? "任意 OpenAI 兼容服务；当前用的是内置免费默认值，可直接改成自己的。"
-            : "任意 OpenAI 兼容服务；Key 只存你本机。"
+          !canManageAi
+            ? "由管理员统一配置，所有用户共用同一套模型。"
+            : fromFreePreset
+              ? "任意 OpenAI 兼容服务；当前用的是内置免费默认值，可直接改成自己的。"
+              : "任意 OpenAI 兼容服务；Key 只存你本机。"
         }
         details={
           fromFreePreset ? (
@@ -421,12 +433,13 @@ async function LlmConfigSection() {
             </p>
           ) : (
             <p>
-              自带你自己的 key——它只存在你这台机器的数据库里，作者看不到。未配置时回落内置免费模型；本地模型
-              Key 可留空。留空 API Key 不会改动已保存的值。
+              {canManageAi
+                ? "自带你自己的 key——它只存在你这台机器的数据库里，作者看不到。未配置时回落内置免费模型；本地模型 Key 可留空。留空 API Key 不会改动已保存的值。"
+                : "管理员配置的模型会直接用于你的获取任务，你无需也不能单独修改。"}
             </p>
           )
         }
-        headerAction={fromFreePreset ? undefined : <RestoreFreeLlmButton />}
+        headerAction={canManageAi && !fromFreePreset ? <RestoreFreeLlmButton /> : undefined}
       >
         {/* 出厂态表单预填：DB 空时展示预设的真实值（可改）。只在免费档预填 ——
             env 层在供值时（DB 空、source=env）保持显示 DB 空值，预填会把预设冻进
@@ -435,12 +448,26 @@ async function LlmConfigSection() {
             useState 的旧值让位给服务端真相 —— 否则点完换回按钮表单还留着旧服务地址，
             用户再点一次保存就把旧配置悄悄写回去了（走查实证过这个陷阱）。输入过程
             不会触发（props 只在 action 成功 + refresh 后才变）。 */}
-        <LlmConfigForm
-          key={`${fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}|${fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}`}
-          baseURL={fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}
-          modelId={fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}
-          apiKeySet={apiKeySet}
-        />
+        {canManageAi ? (
+          <LlmConfigForm
+            key={`${fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}|${fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}`}
+            baseURL={fromFreePreset ? FREE_LLM_PRESET.baseURL : baseURL}
+            modelId={fromFreePreset ? FREE_LLM_PRESET.modelId : modelId}
+            apiKeySet={apiKeySet}
+          />
+        ) : (
+          <div className="push-form">
+            <div className="push-field">
+              <label className="push-label">Base URL（管理员配置）</label>
+              <input type="text" className="setting-control" value={effectiveLlm.baseURL ?? ""} disabled readOnly aria-label="LLM Base URL（只读）" />
+            </div>
+            <div className="push-field">
+              <label className="push-label">Model ID（管理员配置）</label>
+              <input type="text" className="setting-control" value={effectiveLlm.modelId ?? ""} disabled readOnly aria-label="LLM Model ID（只读）" />
+            </div>
+            <p className="panel-note">API Key 由管理员统一保管{apiKeySet ? "（已设置）" : "（未设置）"}，不向其他用户展示。需要更换模型请联系站主。</p>
+          </div>
+        )}
       </ServiceBlock>
       <ServiceBlock
         name="Jev 候选预筛"
@@ -471,13 +498,25 @@ async function LlmConfigSection() {
           </>
         }
       >
-        <JevPrefilterForm
-          baseUrl={jevBaseUrlOverride}
-          inheritedBaseUrl={jevInheritedBaseUrl}
-          apiKeySet={Boolean(jev.apiKey)}
-          enabled={jev.enabled}
-          healthy={jev.health === "ok"}
-        />
+        {canManageAi ? (
+          <JevPrefilterForm
+            baseUrl={jevBaseUrlOverride}
+            inheritedBaseUrl={jevInheritedBaseUrl}
+            apiKeySet={Boolean(jev.apiKey)}
+            enabled={jev.enabled}
+            healthy={jev.health === "ok"}
+          />
+        ) : (
+          <div className="push-form">
+            <div className="push-field">
+              <label className="push-label">Base URL（管理员配置）</label>
+              <input type="text" className="setting-control" value={jev.baseUrl} disabled readOnly aria-label="Jev Base URL（只读）" />
+            </div>
+            <p className="panel-note">
+              Jev 由管理员统一管理：当前{isJevPrefilterActive(jev) ? `已启用${jevModel ? `（${jevModel}）` : ""}` : "未启用"}，API Key 不向其他用户展示。
+            </p>
+          </div>
+        )}
       </ServiceBlock>
       <ServiceBlock
         name="Agent 记忆"

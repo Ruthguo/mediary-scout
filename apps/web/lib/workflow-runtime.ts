@@ -587,6 +587,27 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  * no-data sentinel (fail-closed; middleware redirects to /login first).
  */
 /**
+ * AI 模型配置由站主统一管理（多用户）：主模型 LLM 三件套 + Jev 预筛整套
+ * （key/地址/开关/探活结论）只认站主账号保存的值，站主改一次、所有账号
+ * 立即生效，新账号自动继承；各账号历史上自己存的同名行保留但不再生效
+ * （回滚即恢复按账号读）。站主未配置时仍走 global app_settings → env →
+ * 出厂免费预设的既有回落链。单用户模式不启用：行为与改造前完全一致。
+ * 这里用字面量而非下方 LLM_* / JEV_* 常量（定义在本函数之后），
+ * admin-managed-ai-config.test.ts 断言两者永不漂移。
+ */
+export const ADMIN_MANAGED_AI_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "llm_base_url", // LLM_BASE_URL_SETTING_KEY
+  "llm_api_key", // LLM_API_KEY_SETTING_KEY
+  "llm_model_id", // LLM_MODEL_ID_SETTING_KEY
+  "jev_api_key", // JEV_API_KEY_SETTING_KEY
+  "jev_base_url", // JEV_BASE_URL_SETTING_KEY
+  "jev_prefilter_enabled", // JEV_PREFILTER_ENABLED_SETTING_KEY
+  "jev_health", // JEV_HEALTH_SETTING_KEY
+  "jev_model", // JEV_MODEL_SETTING_KEY
+  "jev_probed_for", // JEV_PROBED_FOR_SETTING_KEY
+]);
+
+/**
  * §7 per-account settings facade. Every settings reader (getLlmConfig,
  * getQualityPreference, getTmdbAccesses, …) takes a `{ getSetting }` source and
  * already falls back to env. Wrapping the repo so `getSetting(key)` resolves
@@ -596,18 +617,37 @@ export async function resolveSessionAccountId(signedCookie: string): Promise<str
  * operator's shared default) applies; otherwise env. acct_default (single-user)
  * has no per-key account_settings, so it reads exactly the global values it
  * always did — single-user behavior is unchanged.
+ *
+ * 例外（多用户）：ADMIN_MANAGED_AI_SETTING_KEYS 里的 AI 模型配置不读本账号行，
+ * 改读站主账号行 —— 设置页、worker、search、agent-api 等所有经此门面的读取
+ * 路径因此统一拿到站主配置，无需逐个调用点改造。写路径由 actions 的站主
+ * 门禁守住（resolveCurrentIsOwner），非站主写不进来。
  */
 export function getAccountScopedSettings(
   accountId: string,
   /** Injectable for callers that already hold the repository (a server action
    *  that also writes through it, a test with a swapped repo). Defaults to the
    *  process-wide one, so every existing call site is unchanged. */
-  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting">,
+  repo?: Pick<WorkflowRepository, "getAccountSetting" | "getSetting"> &
+    Partial<Pick<WorkflowRepository, "listAccounts">>,
 ): { getSetting(key: string): Promise<string | null>; getOwnSetting(key: string): Promise<string | null> } {
   const repository = repo ?? getWorkflowRepository();
+  // 站主 id 在一个门面实例（一次请求 / 一次 run）内只查一次。
+  let ownerAccountIdPromise: Promise<string> | undefined;
+  const sourceAccountId = (key: string): Promise<string> => {
+    if (!isMultiUserEnabled() || !ADMIN_MANAGED_AI_SETTING_KEYS.has(key)) {
+      return Promise.resolve(accountId);
+    }
+    ownerAccountIdPromise ??= (async () => {
+      const accounts = repository.listAccounts ? await repository.listAccounts() : [];
+      // 找不到站主（实例未初始化）→ 退回本账号行，即改造前行为。
+      return accounts.find((account) => account.isOwner)?.id ?? accountId;
+    })();
+    return ownerAccountIdPromise;
+  };
   return {
     async getSetting(key: string): Promise<string | null> {
-      const own = await repository.getAccountSetting(accountId, key);
+      const own = await repository.getAccountSetting(await sourceAccountId(key), key);
       if (own !== null && own !== "") {
         return own;
       }
@@ -615,9 +655,11 @@ export function getAccountScopedSettings(
     },
     // The account's own row only, no fallback: for the few readers that must know
     // WHERE a value came from (getJevConfig: a URL the account chose may not carry a
-    // key the account borrowed from the instance).
+    // key the account borrowed from the instance). AI 模型 key 在多用户下返回的是
+    // 站主行 —— 对 getJevConfig 而言「自选 URL + 自己的 key」即站主的整套配置，
+    // 配对一致，不会误判 borrowed-key。
     async getOwnSetting(key: string): Promise<string | null> {
-      return repository.getAccountSetting(accountId, key);
+      return repository.getAccountSetting(await sourceAccountId(key), key);
     },
   };
 }
