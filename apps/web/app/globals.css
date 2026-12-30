@@ -6398,3 +6398,127 @@ select.setting-control {
   color: var(--danger, #ff8078);
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
+
+/* ---------- 盘搜直搜 (/pan-search) ---------- */
+.pan-search-form {
+  margin-bottom: 16px;
+}
+.pan-search-form .search-box {
+  flex: 1;
+  min-width: 0;
+}
+.pan-search-form .search-box input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+.pan-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.pan-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.pan-filter-chip:hover {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+.pan-filter-chip.is-active {
+  background: var(--text);
+  color: #121212;
+}
+.pan-result-count {
+  margin: 0 0 12px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+.pan-result-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pan-result-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--bg-surface);
+  border-radius: var(--radius-card);
+  padding: 14px 16px;
+}
+.pan-result-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.pan-result-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.pan-result-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pan-result-source {
+  color: var(--text-faint);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.pan-result-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.pan-copy-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.pan-copy-button {
+  cursor: pointer;
+  font-family: inherit;
+}
+.pan-copy-failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--warning);
+  font-size: 12px;
+}
+.pan-copy-failed input {
+  width: 220px;
+  max-width: 50vw;
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+@media (max-width: 720px) {
+  .pan-result-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pan-result-actions {
+    justify-content: flex-start;
+  }
+}
