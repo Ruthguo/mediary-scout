@@ -1,8 +1,10 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { ExternalLink, Search } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { PanCopyButton } from "../../components/pan-copy-button";
+import { PanSearchForm } from "../../components/pan-search-form";
+import { PanSearchLoading, PanSearchLoadingShell } from "../../components/pan-search-loading";
 import { GitHubNameplate } from "../../components/github-nameplate";
 import { resolveGlobalWorkspace } from "../../lib/workflow-runtime";
 import {
@@ -16,26 +18,21 @@ import {
   type PanSearchTypeFilter,
 } from "../../lib/pan-search";
 
-// 盘搜直搜：关键词原样搜索、只看链接不转存。searchParams 是动态输入，
-// 放进 Suspense 让静态壳先渲染（与 activity 页同构）。
+// 盘搜直搜：关键词原样搜索、只看链接不转存。
+// 结构：侧边栏/标题/表单/筛选 chip 立即渲染，只有结果区是 async 组件、
+// 包在 keyed Suspense 里。PanSou 一次搜索要轮询数秒，等待期间结果区显示
+// 转圈 + 骨架屏（PanSearchLoading），而不是整页空白黑屏。key 随
+// keyword+typeFilter 变化，搜索和切筛选都会重新挂载结果区、重新显示
+// loading，不会停在旧结果上。整页导航另有同目录 loading.tsx 兜底。
 export default function PanSearchPage({
   searchParams,
 }: {
   searchParams: Promise<{ q?: string; type?: string; w?: string }>;
 }) {
   return (
-    <Suspense fallback={<PanSearchShell />}>
+    <Suspense fallback={<PanSearchLoadingShell />}>
       <PanSearchSurface searchParams={searchParams} />
     </Suspense>
-  );
-}
-
-function PanSearchShell() {
-  return (
-    <div className="app-shell">
-      <AppSidebar active="pan-search" />
-      <main className="main product-main" aria-busy="true" />
-    </div>
   );
 }
 
@@ -57,9 +54,6 @@ async function PanSearchSurface({
   const workspace = await resolveGlobalWorkspace(w);
   const keyword = normalizePanKeyword(q ?? "");
   const typeFilter = parsePanSearchType(type);
-  const result: PanSearchResult | null = keyword
-    ? await searchPanDirect(keyword, typeFilter)
-    : null;
 
   return (
     <div className="app-shell">
@@ -72,27 +66,9 @@ async function PanSearchSurface({
           </div>
         </div>
 
-        <form className="search-form pan-search-form" role="search" action="/pan-search" method="get">
-          {typeFilter !== "all" ? <input type="hidden" name="type" value={typeFilter} /> : null}
-          {w ? <input type="hidden" name="w" value={w} /> : null}
-          <label className="search-box search-box-large">
-            <Search size={18} aria-hidden />
-            <input
-              key={keyword}
-              name="q"
-              aria-label="盘搜关键词"
-              placeholder="输入关键词，直接搜网盘资源"
-              defaultValue={keyword}
-              maxLength={120}
-            />
-          </label>
-          <button className="primary-button" type="submit">
-            <Search size={16} aria-hidden />
-            搜索
-          </button>
-        </form>
+        <PanSearchForm defaultKeyword={keyword} typeFilter={typeFilter} w={w} />
 
-        {result ? (
+        {keyword ? (
           <>
             <nav className="pan-filter-row" aria-label="按网盘类型筛选">
               <Link
@@ -111,7 +87,12 @@ async function PanSearchSurface({
                 </Link>
               ))}
             </nav>
-            <PanSearchResults result={result} typeFilter={typeFilter} />
+            <Suspense
+              key={`${keyword}\0${typeFilter}`}
+              fallback={<PanSearchLoading keyword={keyword} />}
+            >
+              <PanSearchResultsSection keyword={keyword} typeFilter={typeFilter} />
+            </Suspense>
           </>
         ) : (
           <div className="quiet-state">
@@ -123,6 +104,18 @@ async function PanSearchSurface({
       </main>
     </div>
   );
+}
+
+/** 唯一真正等 PanSou 的部分；挂起时由外层 keyed Suspense 显示 loading。 */
+async function PanSearchResultsSection({
+  keyword,
+  typeFilter,
+}: {
+  keyword: string;
+  typeFilter: PanSearchTypeFilter;
+}) {
+  const result = await searchPanDirect(keyword, typeFilter);
+  return <PanSearchResults result={result} typeFilter={typeFilter} />;
 }
 
 function PanSearchResults({

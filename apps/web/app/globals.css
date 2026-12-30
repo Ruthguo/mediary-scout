@@ -6522,3 +6522,43 @@ select.setting-control {
     justify-content: flex-start;
   }
 }
+
+/* 盘搜直搜 loading：转圈状态条 + 结果骨架屏，搜索数秒期间可见、非黑屏 */
+.pan-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pan-loading-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--bg-surface);
+  border-radius: var(--radius-card);
+  padding: 16px;
+  color: var(--text-muted);
+}
+.pan-loading-status strong {
+  display: block;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.pan-loading-note {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+}
+.pan-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pan-skeleton-card {
+  height: 74px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pan-loading .spin,
+  .pan-skeleton-card::after {
+    animation: none;
+  }
+}
